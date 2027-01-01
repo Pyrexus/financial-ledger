@@ -1,125 +1,87 @@
-/**
- * Overlay primitives: Modal (desktop) / Sheet (mobile), Popover, Toast,
- * ConfirmDialog. Focus is trapped, Escape closes, body scroll locks.
- */
 import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
+  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect,
+  useMemo, useRef, useState, type ReactNode, type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { CircleAlert, CircleCheck, Info, TriangleAlert, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { Button } from './primitives';
+import './overlays.css';
 
-function useLockBodyScroll(active: boolean) {
-  useEffect(() => {
-    if (!active) return;
-    const prev = document.body.style.overflow;
+const focusable = 'a[href], input, select, textarea, button, [tabindex]:not([tabindex="-1"])';
+
+/** Only the top layer owns Escape and Tab, including an image opened from a note. */
+export function useDialog(open: boolean, panel: RefObject<HTMLElement>, onClose: () => void) {
+  const close = useRef(onClose);
+  useLayoutEffect(() => { close.current = onClose; });
+
+  useLayoutEffect(() => {
+    const el = panel.current;
+    if (!open || !el) return;
+    const trigger = document.activeElement as HTMLElement | null;
+    const previous = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prev;
-    };
-  }, [active]);
-}
+    const visible = () => Array.from(el.querySelectorAll<HTMLElement>(focusable))
+      .filter(item => item.tabIndex >= 0 && !item.matches(':disabled') && item.getClientRects().length);
+    const targets = visible();
+    const first = targets.find(item => item.matches('input:not([type="file"]), textarea, select'))
+      ?? targets.find(item => item.hasAttribute('data-close')) ?? targets[0] ?? el;
+    first.focus({ preventScroll: true });
 
-function useEscape(active: boolean, onClose: () => void) {
-  useEffect(() => {
-    if (!active) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
+    function handleKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing) return;
+      const stack = document.querySelectorAll('[aria-modal="true"]');
+      if (stack[stack.length - 1] !== el) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close.current();
       }
+      if (event.key !== 'Tab') return;
+      const items = visible();
+      const i = items.indexOf(document.activeElement as HTMLElement);
+      if (i < 0 || (event.shiftKey ? i === 0 : i === items.length - 1)) {
+        event.preventDefault();
+        (items[event.shiftKey ? items.length - 1 : 0] ?? panel.current)?.focus();
+      }
+    }
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('keydown', handleKey);
+      document.body.style.overflow = previous;
+      trigger?.focus?.({ preventScroll: true });
     };
-    document.addEventListener('keydown', handler);
-    return () => document.removeEventListener('keydown', handler);
-  }, [active, onClose]);
+  }, [open, panel]);
 }
 
-/**
- * Modal on >=640px, bottom sheet on phones (18 s3: sheets over dialogs on
- * mobile, reachable with a thumb).
- */
-export function Modal({
-  open,
-  onClose,
-  title,
-  description,
-  children,
-  footer,
-  size = 'md',
-}: {
+export function Modal({ open, onClose, title, description, children, footer, size = 'md' }: {
   open: boolean;
   onClose: () => void;
   title: string;
   description?: string;
-  children: ReactNode;
+  children?: ReactNode;
   footer?: ReactNode;
   size?: 'sm' | 'md' | 'lg';
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
-  useLockBodyScroll(open);
-  useEscape(open, onClose);
-
-  useEffect(() => {
-    if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const t = window.setTimeout(() => {
-      const focusable = panelRef.current?.querySelector<HTMLElement>(
-        'input,textarea,select,button:not([data-close]),[tabindex]:not([tabindex="-1"])',
-      );
-      focusable?.focus();
-    }, 40);
-    return () => {
-      window.clearTimeout(t);
-      previouslyFocused?.focus?.();
-    };
-  }, [open]);
-
+  const id = useId();
+  useDialog(open, panelRef, onClose);
   if (!open) return null;
-
-  const maxW = size === 'sm' ? 'sm:max-w-sm' : size === 'lg' ? 'sm:max-w-2xl' : 'sm:max-w-lg';
-
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center sm:justify-center">
-      <div
-        className="absolute inset-0 animate-fade-rise"
-        style={{ background: 'var(--overlay)' }}
-        onClick={onClose}
-        aria-hidden
-      />
-      <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className={cn(
-          'relative w-full elevated-glass shadow-e3 animate-fade-rise safe-bottom',
-          'rounded-t-xl sm:rounded-xl max-h-[90vh] flex flex-col',
-          maxW,
-        )}
-      >
-        {/* Grab handle - a sheet affordance on touch devices. */}
-        <div className="sm:hidden pt-2.5 pb-1 grid place-items-center">
-          <div className="h-1 w-9 rounded-full bg-[var(--border-strong)]" />
-        </div>
-        <div className="px-5 pt-4 pb-3 border-b border-[var(--border)]">
-          <h2 className="text-[16px] font-semibold text-[var(--text-1)]">{title}</h2>
-          {description && (
-            <p className="mt-1 text-[13px] text-[var(--text-3)] leading-relaxed">{description}</p>
-          )}
-        </div>
-        <div className="px-5 py-4 overflow-y-auto flex-1">{children}</div>
-        {footer && (
-          <div className="px-5 py-3.5 border-t border-[var(--border)] flex items-center justify-end gap-2">
-            {footer}
+    <div className="modal-stage">
+      <div className="modal-shade" onClick={onClose} aria-hidden />
+      <div ref={panelRef} role="dialog" tabIndex={-1} aria-modal="true" aria-label={title}
+        aria-describedby={description ? id : undefined} data-size={size} className="modal-panel elevated-glass">
+        <div className="modal-head">
+          <div className="min-w-0">
+            <h2>{title}</h2>
+            {description && <p id={id} className="mt-1.5 text-[13.5px] text-content-2 leading-relaxed">{description}</p>}
           </div>
-        )}
+          <Button type="button" variant="ghost" size="icon" aria-label="Dismiss dialog" onClick={onClose}>
+            <X size={19} />
+          </Button>
+        </div>
+        {children && <div className="modal-body">{children}</div>}
+        {footer && <div className="modal-buttons">{footer}</div>}
       </div>
     </div>,
     document.body,
@@ -127,15 +89,8 @@ export function Modal({
 }
 
 export function ConfirmDialog({
-  open,
-  onClose,
-  onConfirm,
-  title,
-  description,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
-  destructive,
-  loading,
+  open, onClose, onConfirm, title, description, confirmLabel = 'Confirm', cancelLabel = 'Cancel',
+  destructive, loading,
 }: {
   open: boolean;
   onClose: () => void;
@@ -149,107 +104,99 @@ export function ConfirmDialog({
 }) {
   return (
     <Modal
-      open={open}
-      onClose={onClose}
-      title={title}
-      description={description}
-      size="sm"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} data-close>
-            {cancelLabel}
-          </Button>
-          <Button
-            variant={destructive ? 'danger' : 'primary'}
-            onClick={onConfirm}
-            loading={loading}
-          >
-            {confirmLabel}
-          </Button>
-        </>
-      }
-    >
-      <p className="text-[13.5px] text-[var(--text-2)] leading-relaxed">
-        {destructive
-          ? 'This action can be undone from Trash.'
-          : 'Please confirm you want to continue.'}
-      </p>
-    </Modal>
+      open={open} onClose={onClose} title={title} description={description} size="sm"
+      footer={<>
+        <Button variant="ghost" onClick={onClose} data-close>{cancelLabel}</Button>
+        <Button variant={destructive ? 'danger' : 'primary'} onClick={onConfirm} loading={loading}>
+          {confirmLabel}
+        </Button>
+      </>}
+    />
   );
 }
 
-/** Anchored popover used by the Note affordance and menus. */
+/** Measure the real panel, including async suggestions, before choosing a side. */
 export function Popover({
-  open,
-  onClose,
-  anchorRef,
-  children,
-  align = 'end',
-  width = 300,
+  open, onClose, anchorRef, children, align = 'end', width = 300, label, focusOnOpen = true,
 }: {
   open: boolean;
   onClose: () => void;
-  anchorRef: React.RefObject<HTMLElement>;
+  anchorRef: RefObject<HTMLElement>;
   children: ReactNode;
   align?: 'start' | 'end';
   width?: number;
+  label: string;
+  focusOnOpen?: boolean;
 }) {
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  useEscape(open, onClose);
+  const close = useRef(onClose);
+  useLayoutEffect(() => { close.current = onClose; });
 
-  useEffect(() => {
-    if (!open || !anchorRef.current) return;
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const panel = panelRef.current;
+    if (!open || !anchor || !panel) return;
     const place = () => {
-      const r = anchorRef.current?.getBoundingClientRect();
-      if (!r) return;
-      const w = Math.min(width, window.innerWidth - 16);
-      let left = align === 'end' ? r.right - w : r.left;
-      left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
-      // Flip above the anchor when there is not enough room below.
-      const belowSpace = window.innerHeight - r.bottom;
-      const top = belowSpace < 220 ? Math.max(8, r.top - 8 - 200) : r.bottom + 8;
-      setPos({ top, left });
+      const r = anchor.getBoundingClientRect();
+      const w = Math.min(width, document.documentElement.clientWidth - 24);
+      const edge = window.visualViewport?.offsetTop ?? 0;
+      const bottom = edge + (window.visualViewport?.height ?? window.innerHeight);
+      const above = r.top - edge - 20;
+      const below = bottom - r.bottom - 20;
+      const up = below < panel.scrollHeight && above > below;
+      const max = Math.max(80, up ? above : below);
+      const top = up ? r.top - 8 - Math.min(max, panel.offsetHeight) : r.bottom + 8;
+      const left = Math.min(document.documentElement.clientWidth - w - 12,
+        Math.max(12, align === 'end' ? r.right - w : r.left));
+      Object.assign(panel.style, {
+        top: Math.max(top, edge + 8) + 'px', left: left + 'px',
+        width: w + 'px', maxHeight: max + 'px',
+        transformOrigin: (align === 'end' ? 'right ' : 'left ') + (up ? 'bottom' : 'top'),
+      });
     };
     place();
+    const observer = new ResizeObserver(place);
+    observer.observe(panel);
+    observer.observe(anchor);
+    if (focusOnOpen) {
+      const target = panel.querySelector<HTMLElement>('[data-autofocus]') ?? panel.querySelector<HTMLElement>(focusable);
+      (target ?? panel).focus({ preventScroll: true });
+    }
+    const outside = (event: Event) => {
+      if (!panel.contains(event.target as Node) && !anchor.contains(event.target as Node)) close.current();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      close.current();
+      if (focusOnOpen) anchor.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
+    window.visualViewport?.addEventListener('resize', place);
     return () => {
+      observer.disconnect();
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape);
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
+      window.visualViewport?.removeEventListener('resize', place);
     };
-  }, [open, anchorRef, align, width]);
+  }, [open, align, width, anchorRef, focusOnOpen]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (
-        !panelRef.current?.contains(e.target as Node) &&
-        !anchorRef.current?.contains(e.target as Node)
-      ) {
-        onClose();
-      }
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [open, onClose, anchorRef]);
-
-  if (!open || !pos) return null;
-
+  if (!open) return null;
   return createPortal(
-    <div
-      ref={panelRef}
-      role="dialog"
-      className="fixed z-50 card shadow-e3 p-3 animate-fade-rise"
-      style={{ top: pos.top, left: pos.left, width: Math.min(width, window.innerWidth - 16) }}
-    >
+    <div ref={panelRef} tabIndex={-1} role="dialog" aria-label={label}
+      className="popover-panel elevated-glass" style={{ width }}>
       {children}
     </div>,
     document.body,
   );
 }
-
-/* -------------------------------------------------------------- Toast ---- */
 
 export interface Toast {
   id: string;
@@ -292,7 +239,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       {createPortal(
         <div
-          className="fixed z-[60] left-1/2 -translate-x-1/2 bottom-[calc(var(--bottomnav-h)+16px)] sm:bottom-6 sm:left-auto sm:right-6 sm:translate-x-0 flex flex-col gap-2 w-[min(400px,calc(100vw-24px))] no-print"
+          className="toast-stack no-print" aria-label="Notifications"
           role="region"
           aria-live="polite"
         >
@@ -307,54 +254,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 }
 
 function ToastCard({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }) {
-  const accent =
-    toast.tone === 'success'
-      ? 'var(--success)'
-      : toast.tone === 'danger'
-        ? 'var(--danger)'
-        : toast.tone === 'warning'
-          ? 'var(--warning)'
-          : toast.tone === 'info'
-            ? 'var(--info)'
-            : 'var(--text-3)';
+  const tone = toast.tone ?? 'neutral';
+  const Icon = { success: CircleCheck, danger: CircleAlert, warning: TriangleAlert, info: Info, neutral: Info }[tone];
   return (
-    <div className="card elevated-glass shadow-e3 p-3.5 pl-4 flex items-start gap-3 animate-fade-rise relative overflow-hidden">
-      <span
-        aria-hidden
-        className="absolute left-0 top-0 bottom-0 w-[3px]"
-        style={{ background: accent }}
-      />
+    <div className="toast-card elevated-glass" role={tone === 'danger' ? 'alert' : 'status'}>
+      <Icon size={19} aria-hidden style={{ color: tone === 'neutral' ? 'var(--text-3)' : 'var(--' + tone + ')' }} />
       <div className="min-w-0 flex-1">
-        <p className="text-[13.5px] font-semibold text-[var(--text-1)] leading-snug">
-          {toast.title}
-        </p>
-        {toast.description && (
-          <p className="mt-0.5 text-[12.5px] text-[var(--text-3)] leading-snug">
-            {toast.description}
-          </p>
-        )}
+        <p className="font-semibold">{toast.title}</p>
+        {toast.description && <p className="mt-0.5 text-[13px] text-content-2">{toast.description}</p>}
       </div>
       {toast.action && (
-        <button
-          type="button"
-          onClick={() => {
-            toast.action?.onClick();
-            onDismiss();
-          }}
-          className="text-[12.5px] font-semibold text-[var(--accent)] hover:underline shrink-0 px-1"
-        >
+        <button type="button" onClick={() => { toast.action?.onClick(); onDismiss(); }}
+          className="text-[13px] font-semibold text-accent hover:underline shrink-0 px-1 min-h-8">
           {toast.action.label}
         </button>
       )}
-      <button
-        type="button"
-        onClick={onDismiss}
-        aria-label="Dismiss"
-        className="shrink-0 text-[var(--text-3)] hover:text-[var(--text-1)] -mt-0.5 -mr-0.5 h-6 w-6 grid place-items-center rounded"
-      >
-        <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
-        </svg>
+      <button type="button" onClick={onDismiss} aria-label="Dismiss"
+        className="shrink-0 text-content-3 hover:text-content-1 h-8 w-8 grid place-items-center rounded">
+        <X size={16} />
       </button>
     </div>
   );

@@ -1,40 +1,28 @@
-/**
- * Analytics (10-analytics-specification.txt).
- *
- * All aggregation happens in SQL on the Worker; the client only renders
- * small pre-aggregated payloads (10 s4.2). Responses are cached with
- * TanStack Query and revalidated on an interval rather than per render
- * (10 s4.3).
- */
-import type { ReactNode } from 'react';
-import { useMemo, useState } from 'react';
+/** Aggregates are returned by the Worker and cached per reporting period. */
+import { useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import type {
-  AnalyticsAllTime,
-  AnalyticsMonthly,
-  AnalyticsToday,
-  AnalyticsWindow,
-} from '../../../shared/types';
+import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import {
+  CalendarDays,
+  ChartNoAxesCombined,
+  Clock,
+  CloudOff,
+  Coins,
+  IndianRupee,
+  Receipt,
+  RussianRuble,
+  TrendingUp,
+  Wallet,
+  type LucideIcon,
+} from 'lucide-react';
+import { localDateKey } from '../../../shared/business-rules';
+import type { AnalyticsAllTime, AnalyticsMonthly } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
-import { Badge, Card, EmptyState, SectionTitle, Skeleton } from '../../components/ui/primitives';
-import { apiGet } from '../../lib/api';
-import { cn } from '../../lib/cn';
-import { StatCard, ChartCard } from '../../components/ui/shell-primitives';
-import {
-  IcCoins,
-  IcWallet,
-  IcTrend,
-  IcCheckCircle,
-  IcClock,
-  IcLedger,
-} from '../../components/ui/icons';
-import {
-  formatDateMedium,
-  formatDelta,
-  formatMoney,
-  formatNumber,
-} from '../../lib/format';
+import { NumberFlow } from '../../components/ui/NumberFlow';
+import { Badge, Button, Card, EmptyState, SectionTitle, Skeleton } from '../../components/ui/primitives';
+import { StatCard } from '../../components/ui/shell-primitives';
+import { ApiError, apiGet } from '../../lib/api';
+import { formatDateMedium, formatMoney, formatNumber, parseDateKey, type CurrencyKey } from '../../lib/format';
 import {
   ActivityCalendar,
   CompletionBar,
@@ -43,6 +31,7 @@ import {
   RankedBars,
   VolumeChart,
 } from './charts';
+import { useTodayReport, useWindowReport } from './useReports';
 
 type Range = 'today' | '7d' | '30d' | 'monthly' | 'all-time';
 
@@ -55,416 +44,377 @@ const RANGES: Array<{ id: Range; label: string }> = [
 ];
 
 const STALE = 60_000;
+const currentMonth = () => localDateKey().slice(0, 7);
+const tradingDays = (n: number) => `${formatNumber(n)} trading day${n === 1 ? '' : 's'}`;
+const daysOff = (n: number) => `${formatNumber(n)} day${n === 1 ? '' : 's'} off`;
+const transactionCount = (n: number) => `${formatNumber(n)} transaction${n === 1 ? '' : 's'}`;
+const monthLabel = (key: string) =>
+  parseDateKey(key).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
 
 export function AnalyticsPage() {
   const [range, setRange] = useState<Range>('7d');
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(currentMonth);
 
   return (
-    <Page title="Analytics" subtitle="Your trading activity, measured.">
-      <div className="flex gap-1 p-1 rounded-md bg-[var(--surface-2)] border border-[var(--border)] mb-4 overflow-x-auto no-scrollbar">
-        {RANGES.map((r) => (
-          <button
-            key={r.id}
-            type="button"
-            onClick={(e) => {
-              setRange(r.id);
-              e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-            }}
-            className={cn(
-              'h-9 px-3.5 rounded text-[12.5px] font-medium transition-colors whitespace-nowrap shrink-0',
-              range === r.id
-                ? 'bg-[var(--surface-1)] text-[var(--text-1)] shadow-e1'
-                : 'text-[var(--text-3)] hover:text-[var(--text-2)]',
-            )}
-          >
-            {r.label}
-          </button>
-        ))}
+    <Page
+      title="Analytics"
+      actions={
+        <div className="analytics-tools">
+          <div className="segment analytics-period" role="group" aria-label="Analytics period">
+            {RANGES.map(({ id, label }) => (
+              <button key={id} type="button" aria-pressed={range === id} onClick={() => setRange(id)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {range === 'monthly' && (
+            <input
+              type="month"
+              aria-label="Select month"
+              value={month}
+              max={currentMonth()}
+              onChange={(e) => {
+                if (e.target.value && e.target.validity.valid) setMonth(e.target.value);
+              }}
+            />
+          )}
+        </div>
+      }
+    >
+      <div className="analytics">
+        {range === 'today' && <TodayView />}
+        {range === '7d' && <WindowView key="7d" period={7} />}
+        {range === '30d' && <WindowView key="30d" period={30} />}
+        {range === 'monthly' && <MonthlyView month={month} />}
+        {range === 'all-time' && <AllTimeView />}
       </div>
-
-      {range === 'today' && <TodayView />}
-      {range === '7d' && <WindowView key="7d" path="/api/analytics/7d" label="Last 7 days" />}
-      {range === '30d' && <WindowView key="30d" path="/api/analytics/30d" label="Last 30 days" />}
-      {range === 'monthly' && <MonthlyView month={month} onMonthChange={setMonth} />}
-      {range === 'all-time' && <AllTimeView />}
     </Page>
   );
 }
 
-/* --------------------------------------------------------------- tiles ---- */
+type MetricProps = Omit<ComponentProps<typeof StatCard>, 'value' | 'icon'> & {
+  value: number;
+  currency?: CurrencyKey;
+  decimals?: number;
+  icon: LucideIcon;
+};
 
-/**
- * Analytics tiles are the same object as the dashboard's stat cards, so this
- * is a thin adapter over the shared StatCard rather than a second card recipe
- * (brief 4.5: one card system across the app).
- */
-function Metric({
-  label,
-  value,
-  sub,
-  delta,
-  emphasis,
-  icon,
-  tone,
-}: {
-  label: string;
-  value: string;
-  sub?: string;
-  delta?: number | null;
-  emphasis?: boolean;
-  icon?: ReactNode;
-  tone?: 'accent' | 'success' | 'warning' | 'info' | 'neutral';
-}) {
+function Metric({ value, currency, decimals, icon: Icon, ...card }: MetricProps) {
   return (
     <StatCard
-      label={label}
-      value={value}
-      caption={sub}
-      delta={delta}
-      icon={icon}
-      tone={tone ?? 'accent'}
-      hero={emphasis}
+      {...card}
+      icon={<Icon size={18} />}
+      value={<NumberFlow value={value} currency={currency} decimals={decimals} />}
     />
   );
 }
 
 function LoadingGrid() {
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        {Array.from({ length: 4 }).map((_, i) => (
+    <div className="analytics-report" role="status">
+      <span className="sr-only">Loading analytics</span>
+      <div className="analytics-metrics">
+        {Array.from({ length: 4 }, (_, i) => (
           <Card key={i}>
-            <Skeleton className="h-2.5 w-14" />
-            <Skeleton className="h-6 w-24 mt-3" />
-            <Skeleton className="h-2.5 w-16 mt-2.5" />
+            <Skeleton className="h-3 w-2/3" />
+            <Skeleton className="h-7 w-3/4 mt-4" />
+            <Skeleton className="h-3 w-1/2 mt-3" />
           </Card>
         ))}
       </div>
       <Card>
-        <Skeleton className="h-3 w-32 mb-4" />
-        <Skeleton className="h-[200px] w-full" />
+        <Skeleton className="h-4 w-32 mb-5" />
+        <Skeleton className="h-[220px]" />
       </Card>
     </div>
   );
 }
 
-/* --------------------------------------------------------------- today ---- */
-
-function TodayView() {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['analytics', 'today'],
-    queryFn: () => apiGet<AnalyticsToday>('/api/analytics/today'),
-    staleTime: STALE,
-  });
-
-  if (isLoading) return <LoadingGrid />;
-  if (error || !data) return <Card><EmptyState title="Analytics unavailable" description="Could not load today's figures." /></Card>;
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <h2 className="text-[15px] font-semibold text-[var(--text-1)]">
-          {formatDateMedium(data.date)}
-        </h2>
-        {data.dayStatus === 'DAY_OFF' && <Badge tone="warning">Day Off</Badge>}
-      </div>
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Metric label="INR" value={formatMoney(data.totalInr, 'INR')} icon={<IcCoins size={15} />} emphasis />
-        <Metric label="USDT" value={formatMoney(data.totalUsdt, 'USDT')} icon={<IcWallet size={15} />} emphasis />
-        <Metric label="Final RUB" value={formatMoney(data.totalRub, 'RUB')} icon={<IcCoins size={15} />} tone="info" />
-        <Metric label="Extras" value={formatMoney(data.totalExtras, 'EXTRAS')} icon={<IcTrend size={15} />} tone="success" />
-      </div>
-
-      <div className="grid lg:grid-cols-2 gap-3 items-start">
-        <Card>
-          <SectionTitle title="Completion" subtitle="Orders marked done today" />
-          <CompletionBar completed={data.completedCount} pending={data.pendingCount} />
-        </Card>
-        <Card>
-          <SectionTitle title="Activity" subtitle="Rows recorded today" />
-          <p className="num text-[32px] font-semibold text-[var(--text-1)] leading-none">
-            {formatNumber(data.transactionCount)}
-          </p>
-          <p className="text-[12.5px] text-[var(--text-3)] mt-2">
-            transaction{data.transactionCount === 1 ? '' : 's'} recorded
-          </p>
-        </Card>
-      </div>
-    </div>
-  );
+function listenForNetworkChange(update: () => void) {
+  window.addEventListener('online', update);
+  window.addEventListener('offline', update);
+  return () => {
+    window.removeEventListener('online', update);
+    window.removeEventListener('offline', update);
+  };
 }
 
-/* ---------------------------------------------------------- 7d and 30d ---- */
+/** A paused request may already have a usable result from this session. */
+function Report<T>({
+  query,
+  children,
+}: {
+  query: UseQueryResult<T>;
+  children: (data: T) => ReactNode;
+}) {
+  const online = useSyncExternalStore(listenForNetworkChange, () => navigator.onLine);
+  const offline = !online || query.isPaused;
+  const { data, error, isLoading, isFetching } = query;
 
-function WindowView({ path, label }: { path: string; label: string }) {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['analytics', path],
-    queryFn: () => apiGet<AnalyticsWindow>(path),
-    staleTime: STALE,
-  });
-
-  if (isLoading) return <LoadingGrid />;
-  if (error || !data) return <Card><EmptyState title="Analytics unavailable" description="Could not load this window." /></Card>;
-
-  const hasActivity = data.transactionCount > 0;
-
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Metric
-          label="Transactions"
-          value={formatNumber(data.transactionCount)}
-          icon={<IcLedger size={15} />}
-          delta={data.previous?.countChangePct ?? null}
-          sub={
-            Number.isFinite(data.previous?.countChangePct ?? NaN)
-              ? 'vs previous period'
-              : 'no prior activity'
-          }
-          emphasis
-        />
-        <Metric
-          label="Extras"
-          value={formatMoney(data.totalExtras, 'EXTRAS')}
-          icon={<IcTrend size={15} />}
-          delta={data.previous?.extrasChangePct ?? null}
-          sub={
-            Number.isFinite(data.previous?.extrasChangePct ?? NaN)
-              ? 'vs previous period'
-              : 'no prior activity'
-          }
-          emphasis
-        />
-        <Metric label="INR volume" value={formatMoney(data.totalInr, 'INR')} icon={<IcCoins size={15} />} tone="info" sub={`${data.tradingDayCount} trading days`} />
-        <Metric
-          label="Avg / trading day"
-          value={data.avgTransactionsPerTradingDay.toFixed(1)}
-          icon={<IcClock size={15} />}
-          tone="neutral"
-          sub={data.dayOffCount > 0 ? `${data.dayOffCount} day${data.dayOffCount === 1 ? '' : 's'} off excluded` : 'transactions'}
-        />
-      </div>
-
-      {!hasActivity ? (
-        <Card>
-          <EmptyState
-            title="No activity in this period"
-            description="Charts appear once you record transactions in this window."
-          />
-        </Card>
-      ) : (
-        <>
-          <Card>
-            <SectionTitle title="Daily volume" subtitle={`${label} · bars with a 7-day rolling average`} />
-            <VolumeChart data={data.days} />
-          </Card>
-
-          <div className="grid lg:grid-cols-2 gap-3 items-start">
-            <Card>
-              <SectionTitle title="Extras trend" subtitle="Daily extras earned" />
-              <ExtrasTrend data={data.days} />
-            </Card>
-            <Card>
-              <SectionTitle title="Currency movement" subtitle="Daily totals, no conversion applied" />
-              <CurrencyChart data={data.days} />
-            </Card>
-          </div>
-
-          <div className="grid lg:grid-cols-2 gap-3 items-start">
-            <Card>
-              <SectionTitle title="Completion" subtitle="Across the whole period" />
-              <CompletionBar completed={data.completedCount} pending={data.pendingCount} />
-            </Card>
-            <Card>
-              <SectionTitle title="Activity calendar" subtitle="Shaded by transaction volume" />
-              <ActivityCalendar data={data.days} />
-            </Card>
-          </div>
-        </>
-      )}
-    </div>
+  if (isLoading && !offline) return <LoadingGrid />;
+  const retry = (
+    <Button size="sm" loading={isFetching} disabled={isFetching} onClick={() => void query.refetch()}>
+      Try again
+    </Button>
   );
-}
-
-/* ------------------------------------------------------------- monthly ---- */
-
-function MonthlyView({ month, onMonthChange }: { month: string; onMonthChange: (m: string) => void }) {
-  const [metric, setMetric] = useState<'extras' | 'volume'>('extras');
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['analytics', 'monthly', month],
-    queryFn: () => apiGet<AnalyticsMonthly>(`/api/analytics/monthly?month=${month}`),
-    staleTime: STALE,
-  });
-
-  const best = useMemo(() => {
-    if (!data) return [];
-    const src = metric === 'extras' ? data.bestDaysByExtras : data.bestDaysByVolume;
-    return src.map((d) => ({ label: formatDateMedium(d.date), value: d.value }));
-  }, [data, metric]);
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <input
-          type="month"
-          value={month}
-          max={new Date().toISOString().slice(0, 7)}
-          onChange={(e) => e.target.value && onMonthChange(e.target.value)}
-          aria-label="Select month"
-          className="h-9 px-3 rounded-md bg-[var(--surface-1)] border border-[var(--border)] text-[13px] text-[var(--text-1)] focus:outline-none focus:border-[var(--accent)]"
-        />
-      </div>
-
-      {isLoading ? (
-        <LoadingGrid />
-      ) : error || !data ? (
-        <Card><EmptyState title="Analytics unavailable" description="Could not load this month." /></Card>
-      ) : data.transactionCount === 0 ? (
-        <Card>
-          <EmptyState title="No activity this month" description="Choose another month or start recording transactions." />
-        </Card>
-      ) : (
-        <>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <Metric label="Transactions" value={formatNumber(data.transactionCount)} icon={<IcLedger size={15} />} emphasis />
-            <Metric label="Extras" value={formatMoney(data.totalExtras, 'EXTRAS')} icon={<IcTrend size={15} />} emphasis />
-            <Metric label="INR volume" value={formatMoney(data.totalInr, 'INR')} icon={<IcCoins size={15} />} tone="info" />
-            <Metric label="Avg value" value={formatMoney(data.avgTransactionValueInr, 'INR')} icon={<IcCheckCircle size={15} />} tone="neutral" sub="per transaction" />
-          </div>
-
-          <Card>
-            <SectionTitle title="Daily volume" subtitle="Transactions per day this month" />
-            <VolumeChart data={data.days} />
-          </Card>
-
-          <div className="grid lg:grid-cols-2 gap-3 items-start">
-            <Card>
-              <SectionTitle
-                title="Best performing days"
-                action={
-                  <div className="flex gap-1 p-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)]">
-                    {(['extras', 'volume'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setMetric(m)}
-                        className={cn(
-                          'h-7 px-2.5 rounded text-[11.5px] font-medium transition-colors',
-                          metric === m ? 'bg-[var(--surface-1)] text-[var(--text-1)]' : 'text-[var(--text-3)]',
-                        )}
-                      >
-                        {m === 'extras' ? 'Extras' : 'Volume'}
-                      </button>
-                    ))}
-                  </div>
-                }
-              />
-              <RankedBars
-                items={best}
-                valueFormat={(v) => (metric === 'extras' ? formatMoney(v, 'EXTRAS') : formatNumber(v))}
-              />
-            </Card>
-            <Card>
-              <SectionTitle title="Activity calendar" subtitle="Shaded by volume, days off marked" />
-              <ActivityCalendar data={data.days} />
-            </Card>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------ all time ---- */
-
-function AllTimeView() {
-  const navigate = useNavigate();
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['analytics', 'all-time'],
-    queryFn: () => apiGet<AnalyticsAllTime>('/api/analytics/all-time'),
-    staleTime: STALE * 5,
-  });
-
-  if (isLoading) return <LoadingGrid />;
-  if (error || !data) return <Card><EmptyState title="Analytics unavailable" description="Could not load your history." /></Card>;
-
-  if (data.transactionCount === 0) {
+  if (data == null || (error instanceof ApiError && [401, 403].includes(error.status))) {
     return (
       <Card>
         <EmptyState
-          title="No history yet"
-          description="All-time figures appear once you have recorded transactions."
+          icon={offline ? <CloudOff size={20} /> : <ChartNoAxesCombined size={20} />}
+          title={offline ? 'You’re Offline' : 'Analytics Unavailable'}
+          description={offline ? 'Reconnect to load this period.' : 'Couldn’t load figures for this period.'}
+          action={!offline && retry}
         />
       </Card>
     );
   }
 
   return (
-    <div className="space-y-4">
-      <p className="text-[12.5px] text-[var(--text-3)]">
-        {data.firstDate ? `${formatDateMedium(data.firstDate)} — ${formatDateMedium(data.lastDate ?? data.firstDate)}` : ''}
-        {' · '}
-        {data.tradingDayCount} trading days, {data.dayOffCount} days off
-      </p>
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Metric label="Transactions" value={formatNumber(data.transactionCount)} icon={<IcLedger size={15} />} emphasis />
-        <Metric label="Total INR" value={formatMoney(data.totalInr, 'INR')} icon={<IcCoins size={15} />} emphasis />
-        <Metric label="Total USDT" value={formatMoney(data.totalUsdt, 'USDT')} icon={<IcWallet size={15} />} tone="info" />
-        <Metric label="Total Extras" value={formatMoney(data.totalExtras, 'EXTRAS')} icon={<IcTrend size={15} />} tone="success" />
-      </div>
-
-      <div className="grid lg:grid-cols-2 gap-3 items-start">
-        <Card>
-          <SectionTitle title="Completion rate" subtitle="Across your entire history" />
-          <CompletionBar completed={data.completedCount} pending={data.pendingCount} />
-          <p className="text-[12px] text-[var(--text-3)] mt-4 pt-3 border-t border-[var(--border)]">
-            Average transaction value{' '}
-            <span className="num font-medium text-[var(--text-2)]">
-              {formatMoney(data.avgTransactionValueInr, 'INR')}
-            </span>
-          </p>
-        </Card>
-
-        <Card>
-          <SectionTitle title="Most active days" subtitle="Top days by transaction count" />
-          <RankedBars
-            items={data.mostActiveDays.map((d) => ({ label: formatDateMedium(d.date), value: d.value }))}
-            valueFormat={(v) => `${formatNumber(v)} txns`}
-          />
-        </Card>
-      </div>
-
-      <div className="grid lg:grid-cols-2 gap-3 items-start">
-        <Card>
-          <SectionTitle title="Top customers" subtitle="By transaction count" />
-          <RankedBars
-            items={data.topCustomers.map((c) => ({
-              id: c.customerId ?? undefined,
-              label: c.name,
-              value: c.count,
-              sub: formatMoney(c.extras, 'EXTRAS'),
-            }))}
-            valueFormat={(v) => `${formatNumber(v)} txns`}
-            onSelect={(id) => navigate(`/customers/${id}`)}
-            emptyLabel="No linked customers yet"
-          />
-        </Card>
-
-        <Card>
-          <SectionTitle title="Monthly trend" subtitle="Transactions per month" />
-          <RankedBars
-            items={data.monthly.slice(-8).reverse().map((m) => ({
-              label: m.month,
-              value: m.count,
-              sub: formatMoney(m.extras, 'EXTRAS'),
-            }))}
-            valueFormat={(v) => formatNumber(v)}
-          />
-        </Card>
-      </div>
+    <div className="analytics-report">
+      {(offline || error) && (
+        <div className="analytics-notice" role="status">
+          {offline && <CloudOff size={18} aria-hidden />}
+          <span>{offline ? 'You’re offline.' : 'Refresh failed.'} Showing the last available figures.</span>
+          {!offline && retry}
+        </div>
+      )}
+      {children(data)}
     </div>
+  );
+}
+
+function NoActivity({ title, description }: { title: string; description: string }) {
+  return (
+    <Card>
+      <EmptyState icon={<ChartNoAxesCombined size={20} />} title={title} description={description} />
+    </Card>
+  );
+}
+
+function TodayView() {
+  const query = useTodayReport();
+
+  return (
+    <Report query={query}>
+      {(data) => (
+        <>
+          <div className="analytics-metrics">
+            <Metric label="INR" value={data.totalInr} currency="INR" icon={IndianRupee} />
+            <Metric label="USDT" value={data.totalUsdt} currency="USDT" icon={Wallet} />
+            <Metric label="Final RUB" value={data.totalRub} currency="RUB" icon={RussianRuble} tone="info" />
+            <Metric label="Extras" value={data.totalExtras} currency="EXTRAS" icon={TrendingUp} tone="success" />
+          </div>
+          <div className="analytics-pair analytics-today">
+            <Card className="analytics-activity">
+              <SectionTitle
+                title="Activity"
+                subtitle={formatDateMedium(data.date)}
+                action={data.dayStatus === 'DAY_OFF' && <Badge tone="warning">Day Off</Badge>}
+              />
+              <p><NumberFlow value={data.transactionCount} /> transaction{data.transactionCount === 1 ? '' : 's'}</p>
+            </Card>
+            <CompletionBar completed={data.completedCount} pending={data.pendingCount} />
+          </div>
+        </>
+      )}
+    </Report>
+  );
+}
+
+function WindowView({ period }: { period: 7 | 30 }) {
+  const query = useWindowReport(period);
+  const comparison = (delta?: number | null) =>
+    Number.isFinite(delta) ? `vs. prior ${period} days` : 'No prior comparison';
+
+  return (
+    <Report query={query}>
+      {(data) => (
+        <>
+          <div className="analytics-metrics">
+            <Metric
+              label="Transactions"
+              value={data.transactionCount}
+              icon={Receipt}
+              delta={data.previous?.countChangePct}
+              caption={comparison(data.previous?.countChangePct)}
+            />
+            <Metric
+              label="Extras"
+              value={data.totalExtras} currency="EXTRAS"
+              icon={TrendingUp}
+              tone="success"
+              delta={data.previous?.extrasChangePct}
+              caption={comparison(data.previous?.extrasChangePct)}
+            />
+            <Metric
+              label="INR Volume"
+              value={data.totalInr} currency="INR"
+              icon={IndianRupee}
+              tone="info"
+              caption={data.dayOffCount
+                ? `${tradingDays(data.tradingDayCount)} · ${data.dayOffCount} off`
+                : tradingDays(data.tradingDayCount)}
+            />
+            <Metric
+              label="Avg. Transactions"
+              value={Number(data.avgTransactionsPerTradingDay.toFixed(1))}
+              decimals={1}
+              icon={Clock}
+              tone="neutral"
+              caption="Per trading day"
+            />
+          </div>
+
+          {data.transactionCount === 0 ? (
+            <NoActivity
+              title="No Activity in This Period"
+              description="Charts will appear when you record transactions in this period."
+            />
+          ) : (
+            <div className="analytics-charts">
+              <VolumeChart data={data.days} />
+              <CompletionBar completed={data.completedCount} pending={data.pendingCount} />
+              <ExtrasTrend data={data.days} />
+              <CurrencyChart data={data.days} />
+              <ActivityCalendar data={data.days} />
+            </div>
+          )}
+        </>
+      )}
+    </Report>
+  );
+}
+
+function MonthlyView({ month }: { month: string }) {
+  const [metric, setMetric] = useState<'extras' | 'volume'>('extras');
+  const query = useQuery({
+    queryKey: ['analytics', 'monthly', month],
+    queryFn: () => apiGet<AnalyticsMonthly>(`/api/analytics/monthly?month=${month}`),
+    staleTime: STALE,
+  });
+
+  return (
+    <Report query={query}>
+      {(data) => data.transactionCount === 0 ? (
+        <NoActivity title="No Activity This Month" description="Choose another month or start recording transactions." />
+      ) : (
+        <>
+          <div className="analytics-metrics">
+            <Metric label="Transactions" value={data.transactionCount} icon={Receipt} />
+            <Metric label="Extras" value={data.totalExtras} currency="EXTRAS" icon={TrendingUp} tone="success" />
+            <Metric label="INR Volume" value={data.totalInr} currency="INR" icon={IndianRupee} tone="info" />
+            <Metric
+              label="Average Value"
+              value={data.avgTransactionValueInr}
+              currency="INR"
+              icon={Coins}
+              tone="neutral"
+              caption="Per transaction"
+            />
+          </div>
+
+          <VolumeChart data={data.days} />
+          <div className="analytics-pair analytics-month">
+            <Card>
+              <div className="analytics-heading">
+                <SectionTitle title="Best Performing Days" />
+                <div className="segment analytics-metric-switch" role="group" aria-label="Rank days by">
+                  {(['extras', 'volume'] as const).map((key) => (
+                    <button key={key} type="button" onClick={() => setMetric(key)} aria-pressed={metric === key}>
+                      {key === 'extras' ? 'Extras' : 'Volume'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <RankedBars
+                items={(metric === 'extras' ? data.bestDaysByExtras : data.bestDaysByVolume)
+                  .map((d) => ({ label: formatDateMedium(d.date), value: d.value }))}
+                valueFormat={metric === 'extras' ? (v) => formatMoney(v, 'EXTRAS') : transactionCount}
+                emptyLabel={metric === 'extras' ? 'No positive extras this month' : 'No transactions this month'}
+              />
+            </Card>
+            <ActivityCalendar key={month} data={data.days} />
+          </div>
+        </>
+      )}
+    </Report>
+  );
+}
+
+function AllTimeView() {
+  const navigate = useNavigate();
+  const query = useQuery({
+    queryKey: ['analytics', 'all-time'],
+    queryFn: () => apiGet<AnalyticsAllTime>('/api/analytics/all-time'),
+    staleTime: STALE * 5,
+  });
+
+  return (
+    <Report query={query}>
+      {(data) => data.transactionCount === 0 ? (
+        <NoActivity title="No History Yet" description="Your all-time figures will appear after your first transaction." />
+      ) : (
+        <>
+          <div className="analytics-context">
+            {data.firstDate && (
+              <span>
+                <CalendarDays size={18} aria-hidden />
+                {formatDateMedium(data.firstDate)} – {formatDateMedium(data.lastDate ?? data.firstDate)}
+              </span>
+            )}
+            <span>{tradingDays(data.tradingDayCount)} · {daysOff(data.dayOffCount)}</span>
+          </div>
+          <div className="analytics-metrics">
+            <Metric label="Transactions" value={data.transactionCount} icon={Receipt} />
+            <Metric label="Total INR" value={data.totalInr} currency="INR" icon={IndianRupee} />
+            <Metric label="Total USDT" value={data.totalUsdt} currency="USDT" icon={Wallet} tone="info" />
+            <Metric label="Total Extras" value={data.totalExtras} currency="EXTRAS" icon={TrendingUp} tone="success" />
+          </div>
+
+          <div className="analytics-pair">
+            <CompletionBar
+              completed={data.completedCount}
+              pending={data.pendingCount}
+              average={data.avgTransactionValueInr}
+            />
+            <Card>
+              <SectionTitle title="Most Active Days" subtitle="By transaction count" />
+              <RankedBars
+                items={data.mostActiveDays.map((d) => ({ label: formatDateMedium(d.date), value: d.value }))}
+                valueFormat={transactionCount}
+              />
+            </Card>
+          </div>
+          <div className="analytics-pair analytics-history">
+            <Card>
+              <SectionTitle title="Top Customers" subtitle="By transaction count" />
+              <RankedBars
+                items={data.topCustomers.map((c) => ({
+                  id: c.customerId ?? undefined,
+                  label: c.name,
+                  value: c.count,
+                  sub: `${formatMoney(c.extras, 'EXTRAS')} extras`,
+                }))}
+                valueFormat={transactionCount}
+                onSelect={(id) => navigate(`/customers/${id}`)}
+                emptyLabel="No linked customers yet"
+              />
+            </Card>
+            <Card>
+              <SectionTitle title="Monthly Trend" subtitle="Transactions and extras per month" />
+              <RankedBars
+                items={data.monthly.slice(-8).reverse().map((m) => ({
+                  label: monthLabel(m.month),
+                  value: m.count,
+                  sub: `${formatMoney(m.extras, 'EXTRAS')} extras`,
+                }))}
+                valueFormat={transactionCount}
+              />
+            </Card>
+          </div>
+        </>
+      )}
+    </Report>
   );
 }

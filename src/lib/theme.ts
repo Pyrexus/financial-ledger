@@ -1,18 +1,18 @@
-/**
- * Theme registry (17-theme-and-visual-system.txt).
- * The active theme is persisted locally for instant application on reload
- * and mirrored to the server (user_settings.theme) when signed in.
- */
+/** All stored IDs remain valid. Each tint shares the same emerald controls. */
 export const THEMES = [
-  { id: 'light', label: 'Light', group: 'Standard', swatch: '#2f5fd8', bg: '#f6f7f9' },
-  { id: 'dark', label: 'Dark', group: 'Standard', swatch: '#6f95ef', bg: '#14171c' },
-  { id: 'oled', label: 'OLED Dark', group: 'Standard', swatch: '#7aa2ff', bg: '#000000' },
-  { id: 'navy', label: 'Midnight Navy', group: 'Premium', swatch: '#56a8e8', bg: '#0b1524' },
-  { id: 'indigo', label: 'Indigo Executive', group: 'Premium', swatch: '#9a8cff', bg: '#12142a' },
-  { id: 'emerald', label: 'Emerald Ledger', group: 'Premium', swatch: '#3fbe87', bg: '#101715' },
-  { id: 'slate', label: 'Slate Graphite', group: 'Premium', swatch: '#a596e8', bg: '#17191d' },
-  { id: 'pearl', label: 'Pearl', group: 'Premium', swatch: '#10715a', bg: '#f4f2ee' },
+  { id: 'light', label: 'Light', group: 'Appearance', swatch: '#00785a', bg: '#f0f6f4' },
+  { id: 'dark', label: 'Dark', group: 'Appearance', swatch: '#61edc0', bg: '#0b1415' },
+  { id: 'oled', label: 'OLED Black', group: 'Tints', swatch: '#62edbd', bg: '#000000' },
+  { id: 'navy', label: 'Midnight Navy', group: 'Tints', swatch: '#60dec0', bg: '#0b1624' },
+  { id: 'indigo', label: 'Indigo Executive', group: 'Tints', swatch: '#7be6c6', bg: '#151629' },
+  { id: 'emerald', label: 'Emerald Ledger', group: 'Tints', swatch: '#61edb4', bg: '#061b16' },
+  { id: 'slate', label: 'Slate Graphite', group: 'Tints', swatch: '#8ce6d0', bg: '#17191e' },
+  { id: 'pearl', label: 'Pearl', group: 'Tints', swatch: '#046e55', bg: '#f6f4ef' },
 ] as const;
+
+export function isLightTheme(theme: ThemeId) {
+  return theme === 'light' || theme === 'pearl';
+}
 
 export type ThemeId = (typeof THEMES)[number]['id'];
 
@@ -45,6 +45,6 @@ export function applyTheme(theme: ThemeId): void {
 }
 
 export function systemPreferredTheme(): ThemeId {
-  if (typeof window === 'undefined' || !window.matchMedia) return 'navy';
-  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'navy';
+  if (typeof window === 'undefined' || !window.matchMedia) return 'dark';
+  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
 }

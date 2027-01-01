@@ -1,69 +1,60 @@
-/**
- * Customers (08-customer-system.txt).
- *
- * A lightweight directory, NOT a CRM (00 s3). Renaming a customer updates
- * future rows only - historical customer_name_snapshot values are never
- * rewritten (08 s4), and the UI says so explicitly.
- */
-import { useEffect, useMemo, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+/** Reuse the same customer record for the desktop split view and phone detail route. */
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  ArrowLeft, CalendarDays, ChevronRight, CircleCheck, Pencil, Phone, Receipt,
+  Search, Trash2, UserRoundPlus, UsersRound, X,
+} from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { customerCreateSchema, type CustomerCreateInput } from '../../../shared/validation';
-import type {
-  Customer,
-  CustomerSummary,
-  ListResponse,
-  Transaction,
-} from '../../../shared/types';
+import type { Customer, CustomerSummary, ListResponse, Transaction } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
 import {
-  Badge,
-  Button,
-  Card,
-  EmptyState,
-  FieldError,
-  Hint,
-  Input,
-  Label,
-  SectionTitle,
-  Skeleton,
-  Textarea,
+  Badge, Button, Card, EmptyState, FieldError, Hint, Input, Label, Skeleton, Textarea,
 } from '../../components/ui/primitives';
 import { ConfirmDialog, Modal, useToast } from '../../components/ui/overlays';
-import { PillButton } from '../../components/ui/shell-primitives';
-import { IcPlus } from '../../components/ui/icons';
+import { AvatarChip } from '../../components/ui/shell-primitives';
+import { LoadingRows, QueryNotice } from '../../components/ui/query-states';
+import { NumberFlow } from '../../components/ui/NumberFlow';
 import { ApiError, apiDelete, apiGet, apiPatch, apiPost } from '../../lib/api';
-import { formatDateMedium, formatMoney, formatNumber, initials } from '../../lib/format';
-import { cn } from '../../lib/cn';
+import { formatDateMedium, formatMoney, formatNumber, type CurrencyKey } from '../../lib/format';
+import './customers.css';
+
+const desktop = '(min-width: 840px)';
 
 export function CustomersPage() {
   const { id } = useParams();
-  return id ? <CustomerDetail id={id} /> : <CustomerList />;
-}
-
-/* ---------------------------------------------------------------- list ---- */
-
-function CustomerList() {
-  const navigate = useNavigate();
   const { toast } = useToast();
   const qc = useQueryClient();
+  const [split, setSplit] = useState(() => window.matchMedia(desktop).matches);
   const [search, setSearch] = useState('');
   const [debounced, setDebounced] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const searchField = useRef<HTMLInputElement>(null);
+  const links = useRef<HTMLUListElement>(null);
+  const detail = useRef<HTMLElement>(null);
+  const detailOnly = !split && Boolean(id);
+
+  useEffect(() => {
+    const media = window.matchMedia(desktop);
+    const resize = () => setSplit(media.matches);
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebounced(search.trim()), 280);
     return () => window.clearTimeout(t);
   }, [search]);
 
-  const { data, isLoading, error } = useQuery({
+  const customers = useQuery({
     queryKey: ['customers', debounced],
-    queryFn: () =>
-      apiGet<ListResponse<Customer>>(
-        `/api/customers?pageSize=100${debounced ? `&q=${encodeURIComponent(debounced)}` : ''}`,
-      ),
+    queryFn: () => apiGet<ListResponse<Customer>>(
+      '/api/customers?pageSize=100' + (debounced ? '&search=' + encodeURIComponent(debounced) : ''),
+    ),
+    enabled: !detailOnly,
   });
 
   const create = useMutation({
@@ -75,124 +66,177 @@ function CustomerList() {
     },
   });
 
-  const items = data?.items ?? [];
+  const { data, isLoading } = customers;
+  const selected = id ?? (split ? data?.items[0]?.id : undefined);
+  const showDetail = Boolean(selected) || (split && isLoading);
+
+  useEffect(() => {
+    if (!split) return;
+    links.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' });
+  }, [selected, split, data]);
+
+  function moveFocus(e: KeyboardEvent<HTMLUListElement>) {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const items = Array.from(e.currentTarget.querySelectorAll('a'));
+    const i = items.indexOf(e.target as HTMLAnchorElement);
+    if (i === -1) return;
+    switch (e.key) {
+      case 'ArrowUp': items[Math.max(0, i - 1)].focus(); break;
+      case 'ArrowDown': items[Math.min(items.length - 1, i + 1)].focus(); break;
+      case 'Home': items[0].focus(); break;
+      case 'End': items[items.length - 1].focus(); break;
+      default: return;
+    }
+    e.preventDefault();
+  }
+
+  function clearSearch() {
+    setSearch('');
+    setDebounced('');
+    searchField.current?.focus();
+  }
+
+  const add = (
+    <Button
+      className="customer-add" variant="primary"
+      onClick={() => { create.reset(); setCreateOpen(true); }}
+    >
+      <UserRoundPlus size={17} aria-hidden />
+      Add customer
+    </Button>
+  );
 
   return (
     <Page
-      breadcrumbs={[{ label: 'Workspace', to: '/home' }, { label: 'Customers' }]}
-      eyebrow="Directory"
-      title="Customers"
-      subtitle={data ? `${data.total} customer${data.total === 1 ? '' : 's'}` : undefined}
-      actions={
-        <PillButton
-          size="sm"
-          variant="primary"
-          icon={<IcPlus size={15} />}
-          onClick={() => setCreateOpen(true)}
-        >
-          Add customer
-        </PillButton>
-      }
+      title={detailOnly ? undefined : 'Customers'}
+      actions={detailOnly ? undefined : add}
     >
-      <div className="relative mb-4">
-        <svg
-          viewBox="0 0 24 24"
-          className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-3)] pointer-events-none"
-          fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
-        >
-          <circle cx="11" cy="11" r="6.5" />
-          <path d="M16 16l4.5 4.5" />
-        </svg>
-        <Input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by name or phone"
-          className="pl-9"
-          aria-label="Search customers"
-        />
-      </div>
-
-      {isLoading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <Card key={i} className="flex items-center gap-3.5">
-              <Skeleton className="h-10 w-10 rounded-full" />
-              <div className="flex-1 space-y-2">
-                <Skeleton className="h-3.5 w-36" />
-                <Skeleton className="h-3 w-24" />
-              </div>
-            </Card>
-          ))}
-        </div>
-      ) : error ? (
-        <Card>
-          <EmptyState
-            title="Could not load customers"
-            description={error instanceof ApiError && error.isTransient ? 'You appear to be offline. Customers you have used recently are still available in the ledger.' : 'Please try again.'}
-          />
-        </Card>
-      ) : items.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={
-              <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-                <path d="M16 19v-1.5a4 4 0 00-4-4H7a4 4 0 00-4 4V19M9.5 9.5a3.25 3.25 0 100-6.5 3.25 3.25 0 000 6.5" />
-              </svg>
-            }
-            title={debounced ? 'No matching customers' : 'No customers yet'}
-            description={
-              debounced
-                ? 'Try a different name or phone number.'
-                : 'Customers are created automatically as you type names in the ledger, or you can add them here.'
-            }
-            action={<Button variant="primary" onClick={() => setCreateOpen(true)}>Add customer</Button>}
-          />
-        </Card>
-      ) : (
-        <div className="space-y-1.5">
-          {items.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => navigate(`/customers/${c.id}`)}
-              className="w-full card px-3.5 py-3 flex items-center gap-3.5 text-left hover:bg-[var(--surface-2)] transition-colors"
-            >
-              <span
-                className="grid place-items-center h-10 w-10 rounded-full shrink-0 text-[13px] font-semibold"
-                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                aria-hidden
-              >
-                {initials(c.name)}
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="text-[13.5px] font-medium text-[var(--text-1)] truncate">{c.name}</p>
-                <p className="text-[12px] text-[var(--text-3)] truncate">
-                  {c.phone || 'No phone number'}
-                </p>
-              </div>
-              {!c.isActive && <Badge tone="neutral">Inactive</Badge>}
-              <svg viewBox="0 0 24 24" className="h-4 w-4 text-[var(--text-3)] shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M9 5l7 7-7 7" />
-              </svg>
-            </button>
-          ))}
-        </div>
+      {detailOnly && (
+        <Link to="/customers" className="btn btn-ghost btn-sm mb-3 -ml-2">
+          <ArrowLeft size={16} aria-hidden /> Customers
+        </Link>
       )}
-
+      <div className="customer-browser" data-split={split && showDetail}>
+        {!detailOnly && (
+          <Card padded={false} className="customer-directory">
+            <div className="customer-search">
+              <Search aria-hidden size={17} />
+              <Input
+                ref={searchField}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && search) clearSearch();
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    links.current?.querySelector('a')?.focus();
+                  }
+                }}
+                maxLength={120}
+                placeholder="Search by name or phone"
+                aria-label="Search customers"
+                className={search ? 'pl-10 pr-10' : 'pl-10'}
+              />
+              {search && (
+                <button
+                  type="button" className="btn btn-icon btn-ghost"
+                  onClick={clearSearch} aria-label="Clear search"
+                >
+                  <X aria-hidden size={16} />
+                </button>
+              )}
+            </div>
+            <div role="status" className="customer-result-count">
+              {data && (
+                <>
+                  {data.items.length < data.total && formatNumber(data.items.length) + ' of '}
+                  {formatNumber(data.total)} {debounced ? 'match' : 'customer'}{data.total !== 1 && (debounced ? 'es' : 's')}
+                </>
+              )}
+            </div>
+            {customers.isPaused || customers.isError ? (
+              <div className="px-4">
+                <QueryNotice query={customers} resource="customers" />
+                {!data && (
+                  <p className="mb-4 text-[13px] text-content-2">Recent customers remain available in the ledger.</p>
+                )}
+              </div>
+            ) : null}
+            {isLoading && <div className="p-4"><LoadingRows count={6} /></div>}
+            {data && (data.items.length === 0 ? (
+              <EmptyState
+                icon={<UsersRound size={22} />}
+                title={debounced ? 'No matching customers' : 'No customers yet'}
+                description={debounced
+                  ? 'Try another name or phone number.'
+                  : 'Add a customer here or type a name in the daily ledger.'}
+                action={debounced ? <Button onClick={clearSearch}>View all customers</Button> : add}
+              />
+            ) : (
+              <>
+                {split && <a className="sr-only focus:not-sr-only" href="#customer-detail">Skip to customer details</a>}
+                <ul className="customer-results" aria-label="Customer directory" onKeyDown={moveFocus} ref={links}>
+                  {data.items.map((c) => (
+                    <li key={c.id}>
+                      <Link
+                        to={'/customers/' + c.id}
+                        aria-current={c.id === selected ? 'page' : undefined}
+                        onClick={(e) => {
+                          if (split && e.detail === 0) requestAnimationFrame(() => detail.current?.focus());
+                        }}
+                      >
+                        <AvatarChip name={c.name} size={38} />
+                        <span className="flex-1 min-w-0">
+                          <span className="font-semibold block">{c.name}</span>
+                          {c.phone && <span className="text-xs text-content-3 tabular-nums">{c.phone}</span>}
+                        </span>
+                        {!c.isActive && <Badge>Inactive</Badge>}
+                        <ChevronRight aria-hidden size={16} />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ))}
+          </Card>
+        )}
+        {showDetail && (
+          <section
+            id="customer-detail" ref={detail} tabIndex={-1}
+            aria-label="Customer details" className="customer-detail"
+          >
+            {selected
+              ? <CustomerDetail id={selected} key={selected} mobile={detailOnly} />
+              : <DetailLoading />}
+          </section>
+        )}
+      </div>
       <CustomerFormModal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         onSubmit={(v) => create.mutate(v)}
         submitting={create.isPending}
+        paused={create.isPaused}
         error={create.error instanceof ApiError ? create.error.message : null}
       />
     </Page>
   );
 }
 
-/* -------------------------------------------------------------- detail ---- */
+function DetailLoading() {
+  return (
+    <div role="status" className="space-y-4">
+      <span className="sr-only">Loading customer details</span>
+      <Card className="space-y-4">
+        <Skeleton className="h-12 w-1/2" />
+        <Skeleton className="h-16" />
+      </Card>
+      <Card><LoadingRows count={5} /></Card>
+    </div>
+  );
+}
 
-function CustomerDetail({ id }: { id: string }) {
+function CustomerDetail({ id, mobile }: { id: string; mobile: boolean }) {
   const navigate = useNavigate();
   const { toast } = useToast();
   const qc = useQueryClient();
@@ -233,136 +277,88 @@ function CustomerDetail({ id }: { id: string }) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['customers'] });
       toast({ title: 'Customer removed', tone: 'neutral' });
+      setConfirmDelete(false);
       navigate('/customers');
     },
+    onError: (e) => toast({
+      title: 'Could not remove customer',
+      description: e instanceof ApiError ? e.message : 'Try again in a moment.',
+      tone: 'danger',
+    }),
   });
 
-  if (customer.isLoading) {
+  if (customer.isLoading) return <DetailLoading />;
+  if (!customer.data || (customer.error instanceof ApiError && customer.error.status === 404)) {
     return (
-      <Page>
-        <Card className="space-y-3">
-          <Skeleton className="h-5 w-48" />
-          <Skeleton className="h-3.5 w-32" />
-        </Card>
-      </Page>
-    );
-  }
-
-  if (customer.error || !customer.data) {
-    return (
-      <Page>
-        <Card>
-          <EmptyState
-            title="Customer not found"
-            description="This customer does not exist or is not yours."
-            action={<Button variant="secondary" onClick={() => navigate('/customers')}>Back to customers</Button>}
-          />
-        </Card>
-      </Page>
+      <Card>
+        {customer.error instanceof ApiError && customer.error.status === 404
+          ? <EmptyState title="Customer not found" icon={<UsersRound size={22} />} />
+          : <QueryNotice query={customer} resource="this customer" />}
+        <Link to="/customers" className="btn btn-secondary">Back to customers</Link>
+      </Card>
     );
   }
 
   const c = customer.data.customer;
   const s = summary.data?.summary;
-
+  const Heading = mobile ? 'h1' : 'h2';
   return (
-    <Page>
-      <button
-        type="button"
-        onClick={() => navigate('/customers')}
-        className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-3)] hover:text-[var(--text-1)] mb-4 transition-colors"
-      >
-        <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M15 5l-7 7 7 7" />
-        </svg>
-        Customers
-      </button>
-
-      <Card className="mb-4">
-        <div className="flex items-start gap-4">
-          <span
-            className="grid place-items-center h-14 w-14 rounded-full shrink-0 text-[17px] font-semibold"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            aria-hidden
-          >
-            {initials(c.name)}
-          </span>
-          <div className="min-w-0 flex-1">
-            <h1 className="text-[18px] font-semibold text-[var(--text-1)] leading-tight truncate">
-              {c.name}
-            </h1>
-            <p className="text-[13px] text-[var(--text-3)] mt-1">
-              {c.phone || 'No phone number'} · Added {formatDateMedium(new Date(c.createdAt).toISOString().slice(0, 10))}
-            </p>
-            {c.notes && (
-              <p className="text-[13px] text-[var(--text-2)] mt-2.5 leading-relaxed">{c.notes}</p>
-            )}
+    <div className="space-y-4 animate-fade-rise">
+      <QueryNotice query={customer} resource="this customer" />
+      <Card padded={false} className="customer-identity">
+        <div className="customer-contact">
+          <AvatarChip name={c.name} size={54} />
+          <div className="min-w-0">
+            <Heading className="text-[23px]">{c.name}</Heading>
+            <div className="customer-meta">
+              {!c.isActive && <Badge>Inactive</Badge>}
+              <span><Phone aria-hidden size={14} /> {c.phone || 'No phone number'}</span>
+              <span>
+                <CalendarDays aria-hidden size={14} />
+                Added {formatDateMedium(new Date(c.createdAt).toISOString().slice(0, 10))}
+              </span>
+            </div>
           </div>
-          <div className="flex flex-col sm:flex-row gap-2 shrink-0">
-            <Button size="sm" variant="secondary" onClick={() => setEditOpen(true)}>Edit</Button>
-            <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>Remove</Button>
+          <div className="customer-actions">
+            <Button size="sm" onClick={() => { update.reset(); setEditOpen(true); }}>
+              <Pencil size={15} aria-hidden /> Edit
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
+              <Trash2 size={15} aria-hidden /> Remove
+            </Button>
           </div>
+          {c.notes && <p className="customer-notes">{c.notes}</p>}
         </div>
+        {(summary.isPaused || summary.isError) && (
+          <div className="px-4 pt-4"><QueryNotice query={summary} resource="customer totals" /></div>
+        )}
+        {summary.isLoading && <div className="p-5"><Skeleton className="h-16" /></div>}
+        {s && <CustomerTotals summary={s} />}
       </Card>
-
-      {s && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-          <StatTile label="Transactions" value={formatNumber(s.totalTransactions)} />
-          <StatTile label="Total INR" value={formatMoney(s.totalInr, 'INR')} />
-          <StatTile label="Total USDT" value={formatMoney(s.totalUsdt, 'USDT')} />
-          <StatTile label="Total Extras" value={formatMoney(s.totalExtras, 'EXTRAS')} />
+      <Card padded={false} className="customer-history">
+        <div className="customer-history-title">
+          <h2>Transaction history</h2>
+          {s && (
+            <p className="inline-flex flex-wrap items-center gap-2 text-[13px] text-content-2">
+              <span className="tabular-nums">{formatNumber(s.totalTransactions)} total</span>
+              <Badge tone="success"><CircleCheck size={13} aria-hidden />{formatNumber(s.completedCount)} done</Badge>
+              {s.pendingCount > 0 && <Badge tone="warning">{formatNumber(s.pendingCount)} pending</Badge>}
+            </p>
+          )}
         </div>
-      )}
-
-      <Card>
-        <SectionTitle title="Transaction history" subtitle="Most recent first" />
-        {transactions.isLoading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <Skeleton key={i} className="h-10 w-full" />
-            ))}
-          </div>
-        ) : (transactions.data?.items.length ?? 0) === 0 ? (
+        {(transactions.isError || transactions.isPaused) && (
+          <div className="px-4"><QueryNotice query={transactions} resource="transactions" /></div>
+        )}
+        {transactions.isLoading && <div className="p-5"><LoadingRows /></div>}
+        {transactions.data && (transactions.data.items.length === 0 ? (
           <EmptyState
+            icon={<Receipt size={22} />}
             title="No transactions yet"
-            description="Rows linked to this customer will appear here."
+            description="Ledger rows linked to this customer will appear here."
           />
         ) : (
-          <div className="divide-y divide-[var(--border)] -mx-1">
-            {transactions.data?.items.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => t.date && navigate(`/ledger?date=${t.date}`)}
-                className="w-full flex items-center gap-3 px-1 py-2.5 hover:bg-[var(--surface-2)] transition-colors text-left rounded"
-              >
-                <span
-                  aria-hidden
-                  className="h-1.5 w-1.5 rounded-full shrink-0"
-                  style={{
-                    background:
-                      t.status === 'COMPLETED'
-                        ? 'var(--success)'
-                        : t.status === 'READY'
-                          ? 'var(--warning)'
-                          : 'var(--text-3)',
-                  }}
-                />
-                <span className="text-[12.5px] text-[var(--text-3)] w-[86px] shrink-0">
-                  {t.date ? formatDateMedium(t.date) : '—'}
-                </span>
-                <span className="text-[13px] text-[var(--text-2)] truncate flex-1">
-                  {/* The snapshot is historical - it may differ from the
-                      customer's current name, and that is correct. */}
-                  {t.customerNameSnapshot ?? c.name}
-                </span>
-                <span className="num text-[12.5px] text-[var(--text-1)] shrink-0">
-                  {formatMoney(t.inrAmount, 'INR')}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
+          <TransactionHistory customer={c} data={transactions.data} />
+        ))}
       </Card>
 
       <CustomerFormModal
@@ -371,6 +367,7 @@ function CustomerDetail({ id }: { id: string }) {
         defaultValues={{ name: c.name, phone: c.phone ?? '', notes: c.notes ?? '' }}
         onSubmit={(v) => update.mutate(v)}
         submitting={update.isPending}
+        paused={update.isPaused}
         error={update.error instanceof ApiError ? update.error.message : null}
         isEdit
       />
@@ -380,108 +377,158 @@ function CustomerDetail({ id }: { id: string }) {
         onClose={() => setConfirmDelete(false)}
         onConfirm={() => remove.mutate()}
         title={`Remove ${c.name}?`}
-        description="Their transaction history is preserved - rows keep the customer name recorded at the time."
+        description="Past transactions stay in the ledger with the name recorded at the time."
         confirmLabel="Remove customer"
         destructive
         loading={remove.isPending}
       />
-    </Page>
+    </div>
   );
 }
 
-function StatTile({ label, value }: { label: string; value: string }) {
+function CustomerTotals({ summary }: { summary: CustomerSummary }) {
+  const amounts: { label: string; value: number; currency: CurrencyKey }[] = [
+    { label: 'Total INR', currency: 'INR', value: summary.totalInr },
+    { label: 'Total USDT', currency: 'USDT', value: summary.totalUsdt },
+    { label: 'Final RUB', currency: 'RUB', value: summary.totalRub },
+    { label: 'Extras', currency: 'EXTRAS', value: summary.totalExtras },
+  ];
+  // Use the widest amount to scale all four figures together.
+  const digits = Math.max(...amounts.map(({ value, currency }) => formatMoney(value, currency).length));
+  const fontSize = `clamp(13px, ${155 / digits}cqi, 25px)`;
   return (
-    <Card>
-      <p className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-3)] leading-none">
-        {label}
-      </p>
-      <p className="num text-[19px] font-medium text-[var(--text-1)] mt-2 leading-none truncate">
-        {value}
-      </p>
-    </Card>
+    <dl className="customer-totals" aria-label="All-time totals" data-long={digits > 15}>
+      {amounts.map(({ label, currency, value }) => (
+        <div key={currency}>
+          <dt>{label}</dt>
+          <dd className="num" style={{ fontSize }}>
+            <NumberFlow value={value} currency={currency} />
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
-/* ---------------------------------------------------------------- form ---- */
+const statusLabel = {
+  COMPLETED: { text: 'Completed', tone: 'success' },
+  READY: { text: 'Ready', tone: 'warning' },
+  INCOMPLETE: { text: 'Incomplete', tone: 'neutral' },
+} as const;
+
+function TransactionHistory({ customer, data }: { customer: Customer; data: ListResponse<Transaction> }) {
+  return (
+    <>
+      <div className="customer-row customer-head" aria-hidden>
+        <span>Date and name</span>
+        <span>INR</span>
+        <span>USDT</span>
+        <span>Final RUB</span>
+        <span>Status</span>
+      </div>
+      <ul className="divide-y divide-line" aria-label="Transactions, newest first">
+        {data.items.map((t) => {
+          const status = statusLabel[t.status];
+          return (
+            <li key={t.id}>
+              <Link
+                className="customer-row"
+                to={t.date ? '/ledger?date=' + t.date : '#'}
+                aria-disabled={!t.date}
+                onClick={(e) => { if (!t.date) e.preventDefault(); }}
+              >
+                <span className="min-w-0">
+                  <span className="block font-semibold tabular-nums">
+                    {t.date ? formatDateMedium(t.date) : '—'}
+                  </span>
+                  <span className="text-xs text-content-3">{t.customerNameSnapshot || customer.name}</span>
+                </span>
+                <span className="num"><span className="sr-only">INR </span>{t.inrAmount == null ? '—' : formatMoney(t.inrAmount, 'INR')}</span>
+                <span className="num"><span className="sr-only">USDT </span>{t.usdtAmount == null ? '—' : formatMoney(t.usdtAmount, 'USDT')}</span>
+                <span className="num"><span className="sr-only">Final RUB </span>{t.finalRubAmount == null ? '—' : formatMoney(t.finalRubAmount, 'RUB')}</span>
+                <Badge tone={status.tone}>{status.text}</Badge>
+                {t.date && <ChevronRight aria-hidden size={15} />}
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+      {data.items.length < data.total && (
+        <p className="p-4 text-xs text-content-3">Showing the latest {data.items.length} of {formatNumber(data.total)} transactions.</p>
+      )}
+    </>
+  );
+}
 
 function CustomerFormModal({
-  open,
-  onClose,
-  onSubmit,
-  submitting,
-  error,
-  defaultValues,
-  isEdit,
+  open, onClose, onSubmit, submitting, paused, error, defaultValues, isEdit,
 }: {
   open: boolean;
   onClose: () => void;
   onSubmit: (values: CustomerCreateInput) => void;
   submitting: boolean;
+  paused: boolean;
   error: string | null;
   defaultValues?: Partial<CustomerCreateInput>;
   isEdit?: boolean;
 }) {
+  const form = useId();
   const {
-    register,
-    handleSubmit,
-    reset,
-    formState: { errors },
+    register, handleSubmit, reset, formState: { errors },
   } = useForm<CustomerCreateInput>({
     resolver: zodResolver(customerCreateSchema),
-    defaultValues: defaultValues as CustomerCreateInput,
+    defaultValues,
   });
 
+  const { name = '', phone = '', notes = '' } = defaultValues ?? {};
   useEffect(() => {
-    if (open) reset(defaultValues as CustomerCreateInput);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  const submit = handleSubmit((v) => onSubmit(v));
+    if (open) reset({ name, phone, notes });
+  }, [open, reset, name, phone, notes]);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title={isEdit ? 'Edit customer' : 'Add customer'}
-      description={
-        isEdit
-          ? 'Renaming affects future rows only. Past transactions keep the name recorded at the time.'
-          : undefined
-      }
+      description={isEdit ? 'A new name applies to future rows. Past transactions keep their original name.' : undefined}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose} data-close>Cancel</Button>
-          <Button variant="primary" onClick={() => void submit()} loading={submitting}>
+          <Button type="button" variant="ghost" onClick={onClose} data-close>Cancel</Button>
+          <Button type="submit" form={form} variant="primary" loading={submitting}>
             {isEdit ? 'Save changes' : 'Add customer'}
           </Button>
         </>
       }
     >
-      <form onSubmit={submit} noValidate className="space-y-4">
-        {error && (
-          <div
-            role="alert"
-            className="rounded-md px-3.5 py-3 text-[13px]"
-            style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
-          >
-            {error}
-          </div>
-        )}
+      <form id={form} onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
+        {error && <div role="alert" className="rounded-md p-3 text-[13px] bg-danger-soft text-danger">{error}</div>}
+        {paused && <p role="status" className="text-[13px] text-warning">Waiting for a connection to save.</p>}
         <div>
           <Label htmlFor="c-name" required>Name</Label>
-          <Input id="c-name" invalid={Boolean(errors.name)} {...register('name')} />
-          <FieldError>{errors.name?.message}</FieldError>
+          <Input
+            id="c-name" required autoComplete="off"
+            invalid={Boolean(errors.name)} aria-describedby="c-name-feedback" {...register('name')}
+          />
+          <div id="c-name-feedback"><FieldError>{errors.name?.message}</FieldError></div>
         </div>
         <div>
           <Label htmlFor="c-phone">Phone</Label>
-          <Input id="c-phone" type="tel" inputMode="tel" invalid={Boolean(errors.phone)} {...register('phone')} />
-          <FieldError>{errors.phone?.message}</FieldError>
+          <Input
+            id="c-phone" type="tel" inputMode="tel" autoComplete="off"
+            invalid={Boolean(errors.phone)} aria-describedby="c-phone-feedback" {...register('phone')}
+          />
+          <div id="c-phone-feedback"><FieldError>{errors.phone?.message}</FieldError></div>
         </div>
         <div>
           <Label htmlFor="c-notes">Notes</Label>
-          <Textarea id="c-notes" rows={3} {...register('notes')} />
-          <FieldError>{errors.notes?.message}</FieldError>
-          <Hint>Private to you. Not shown on exports.</Hint>
+          <Textarea
+            id="c-notes" rows={3} className="block"
+            aria-invalid={Boolean(errors.notes)} aria-describedby="c-notes-feedback" {...register('notes')}
+          />
+          <div id="c-notes-feedback">
+            <FieldError>{errors.notes?.message}</FieldError>
+            <Hint>Customer notes are included in your JSON backups.</Hint>
+          </div>
         </div>
       </form>
     </Modal>

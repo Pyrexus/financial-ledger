@@ -10,17 +10,23 @@
  * Offline (09 s6): falls back to whatever Dexie already has, clearly
  * labelled as a partial local view - never an error.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { computeTotals } from '../../../shared/business-rules';
+import {
+  CalendarDays, CalendarOff, ChevronRight, CircleAlert, CircleCheck,
+  CloudOff, Search, SlidersHorizontal, X,
+} from 'lucide-react';
+import { computeTotals, localDateKey } from '../../../shared/business-rules';
 import type { Customer, ListResponse, TimelineDayItem } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
-import { Badge, Button, Card, EmptyState, Input, Label, Skeleton } from '../../components/ui/primitives';
+import { Button, Card, EmptyState, Input, Label, Select } from '../../components/ui/primitives';
+import { LoadingRows } from '../../components/ui/query-states';
+import { StatusBadge } from '../../components/ui/shell-primitives';
 import { ApiError, apiGet } from '../../lib/api';
 import { useSession } from '../../hooks/use-session';
-import { formatDateMedium, formatMoney, formatWeekday } from '../../lib/format';
-import { cn } from '../../lib/cn';
+import { formatDateMedium, formatMoney, formatNumber, formatWeekday } from '../../lib/format';
+import './timeline.css';
 
 type StatusFilter = 'ANY' | 'COMPLETED' | 'PENDING' | 'INCOMPLETE' | 'READY';
 type AmountField = 'inr' | 'usdt' | 'rub' | 'extras';
@@ -47,6 +53,18 @@ const EMPTY_FILTERS: Filters = {
   q: '',
 };
 
+const STATUSES: Record<StatusFilter, string> = {
+  ANY: 'Any status',
+  COMPLETED: 'Completed',
+  PENDING: 'Pending',
+  READY: 'Ready',
+  INCOMPLETE: 'Incomplete',
+};
+
+const AMOUNT_FIELDS: Record<AmountField, string> = {
+  inr: 'INR', usdt: 'USDT', rub: 'Final RUB', extras: 'Extras',
+};
+
 export function TimelinePage() {
   const navigate = useNavigate();
   const { db } = useSession();
@@ -60,11 +78,14 @@ export function TimelinePage() {
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const request = useRef(0);
+  const search = useRef<HTMLInputElement>(null);
+  const filterToggle = useRef<HTMLButtonElement>(null);
 
   // Free text debounces itself; structured filters apply on demand.
   useEffect(() => {
     const t = window.setTimeout(
-      () => setApplied((prev) => ({ ...prev, q: filters.q.trim() })),
+      () => setApplied((prev) => prev.q === filters.q.trim() ? prev : { ...prev, q: filters.q.trim() }),
       320,
     );
     return () => window.clearTimeout(t);
@@ -96,28 +117,37 @@ export function TimelinePage() {
 
   const load = useCallback(
     async (targetPage: number, replace: boolean) => {
+      const current = ++request.current;
       setLoading(true);
       setError(null);
       try {
         const res = await apiGet<ListResponse<TimelineDayItem>>(
           `/api/timeline?${queryString(targetPage)}`,
         );
+        if (current !== request.current) return;
         setItems((prev) => (replace ? res.items : [...prev, ...res.items]));
         setTotal(res.total);
         setPage(res.page);
         setOffline(false);
       } catch (e) {
+        if (current !== request.current) return;
         if (e instanceof ApiError && e.isTransient) setOffline(true);
         else setError(e instanceof ApiError ? e.message : 'Could not load the timeline.');
       } finally {
-        setLoading(false);
+        if (current === request.current) setLoading(false);
       }
     },
     [queryString],
   );
 
   useEffect(() => {
-    void load(1, true);
+    const refresh = () => void load(1, true);
+    refresh();
+    window.addEventListener('online', refresh);
+    return () => {
+      request.current++;
+      window.removeEventListener('online', refresh);
+    };
   }, [load]);
 
   /* Local Dexie fallback so the timeline still shows something offline. */
@@ -143,328 +173,264 @@ export function TimelinePage() {
   const visible = offline ? (localDays ?? []) : items;
   const hasMore = !offline && items.length < total;
   const grouped = useMemo(() => groupByMonth(visible), [visible]);
-  const activeFilterCount = countActive(applied);
+  const count = offline ? visible.length : total;
+  const tags: { text: string; reset: Partial<Filters> }[] = [];
+  if (applied.from) tags.push({ text: 'From ' + formatDateMedium(applied.from), reset: { from: '' } });
+  if (applied.to) tags.push({ text: 'To ' + formatDateMedium(applied.to), reset: { to: '' } });
+  if (applied.customerId) {
+    const name = customers.find((c) => c.id === applied.customerId)?.name;
+    tags.push({ text: name ?? 'Customer', reset: { customerId: '' } });
+  }
+  if (applied.status !== 'ANY') tags.push({ text: STATUSES[applied.status], reset: { status: 'ANY' } });
+  if (applied.minAmount || applied.maxAmount) {
+    const unit = AMOUNT_FIELDS[applied.amountField];
+    const min = applied.minAmount && 'Min ' + applied.minAmount;
+    const max = applied.maxAmount && 'Max ' + applied.maxAmount;
+    tags.push({ text: unit + ' · ' + [min, max].filter(Boolean).join(' – '), reset: { minAmount: '', maxAmount: '' } });
+  }
+
+  const clear = () => {
+    setFilters(EMPTY_FILTERS);
+    setApplied(EMPTY_FILTERS);
+    search.current?.focus();
+  };
+  const closeFilters = () => {
+    setShowFilters(false);
+    filterToggle.current?.focus();
+  };
+  const filtered = tags.length > 0 || Boolean(applied.q);
 
   return (
     <Page
-      breadcrumbs={[{ label: 'Workspace', to: '/home' }, { label: 'Timeline' }]}
-      eyebrow="History"
       title="Timeline"
-      subtitle={
-        offline
-          ? 'Showing locally cached days'
-          : total > 0
-            ? `${total} day${total === 1 ? '' : 's'} recorded`
-            : undefined
-      }
+      subtitle={<span role="status">{loading && !count ? 'Loading history…' :
+        formatNumber(count) + (count === 1 ? ' day' : ' days') +
+        (offline ? ' on this device' : filtered ? ' matching your search' : ' recorded')}</span>}
       actions={
-        <Button
-          size="sm"
-          variant={activeFilterCount > 0 ? 'subtle' : 'secondary'}
-          onClick={() => setShowFilters((v) => !v)}
-        >
-          <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-            <path d="M3 6h18M6 12h12M10 18h4" />
-          </svg>
-          Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
-        </Button>
+        <Link to="/ledger" className="btn btn-secondary btn-md">
+          <CalendarDays size={16} aria-hidden /> Open today
+        </Link>
       }
     >
-      <div className="relative mb-3">
-        <svg
-          viewBox="0 0 24 24"
-          className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--text-3)] pointer-events-none"
-          fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
-        >
-          <circle cx="11" cy="11" r="6.5" />
-          <path d="M16 16l4.5 4.5" />
-        </svg>
-        <Input
-          value={filters.q}
-          onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
-          placeholder="Search customer names and notes"
-          className="pl-9"
-          aria-label="Search the timeline"
-        />
-      </div>
-
-      {showFilters && (
-        <Card className="mb-4 animate-fade-rise">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <Label htmlFor="f-from">From</Label>
-              <Input id="f-from" type="date" value={filters.from} onChange={(e) => setFilters((f) => ({ ...f, from: e.target.value }))} />
-            </div>
-            <div>
-              <Label htmlFor="f-to">To</Label>
-              <Input id="f-to" type="date" value={filters.to} onChange={(e) => setFilters((f) => ({ ...f, to: e.target.value }))} />
-            </div>
-            <div>
-              <Label htmlFor="f-customer">Customer</Label>
-              <Select
-                id="f-customer"
-                value={filters.customerId}
-                onChange={(v) => setFilters((f) => ({ ...f, customerId: v }))}
-                options={[{ value: '', label: 'Any customer' }, ...customers.map((c) => ({ value: c.id, label: c.name }))]}
-              />
-            </div>
-            <div>
-              <Label htmlFor="f-status">Status</Label>
-              <Select
-                id="f-status"
-                value={filters.status}
-                onChange={(v) => setFilters((f) => ({ ...f, status: v as StatusFilter }))}
-                options={[
-                  { value: 'ANY', label: 'Any status' },
-                  { value: 'COMPLETED', label: 'Completed' },
-                  { value: 'PENDING', label: 'Pending' },
-                  { value: 'READY', label: 'Ready' },
-                  { value: 'INCOMPLETE', label: 'Incomplete' },
-                ]}
-              />
-            </div>
-            <div>
-              <Label htmlFor="f-field">Amount field</Label>
-              <Select
-                id="f-field"
-                value={filters.amountField}
-                onChange={(v) => setFilters((f) => ({ ...f, amountField: v as AmountField }))}
-                options={[
-                  { value: 'inr', label: 'INR' },
-                  { value: 'usdt', label: 'USDT' },
-                  { value: 'rub', label: 'Final RUB' },
-                  { value: 'extras', label: 'Extras' },
-                ]}
-              />
-            </div>
-            <div>
-              <Label htmlFor="f-min">Min amount</Label>
-              <Input id="f-min" inputMode="decimal" placeholder="0" value={filters.minAmount} onChange={(e) => setFilters((f) => ({ ...f, minAmount: e.target.value.replace(/[^0-9.]/g, '') }))} />
-            </div>
-            <div>
-              <Label htmlFor="f-max">Max amount</Label>
-              <Input id="f-max" inputMode="decimal" placeholder="Any" value={filters.maxAmount} onChange={(e) => setFilters((f) => ({ ...f, maxAmount: e.target.value.replace(/[^0-9.]/g, '') }))} />
-            </div>
+      <div className="history">
+        <div className="history-search">
+          <div>
+            <Search size={18} aria-hidden />
+            <Input
+              ref={search}
+              value={filters.q}
+              maxLength={120}
+              onChange={(e) => setFilters({ ...filters, q: e.target.value })}
+              placeholder="Find a name or note"
+              aria-label="Search the timeline"
+            />
+            {filters.q && (
+              <Button size="icon" variant="ghost" aria-label="Clear search" onClick={() => {
+                setFilters({ ...filters, q: '' });
+                search.current?.focus();
+              }}>
+                <X size={16} aria-hidden />
+              </Button>
+            )}
           </div>
-
-          <div className="flex items-center justify-end gap-2 mt-4 pt-3 border-t border-[var(--border)]">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setFilters(EMPTY_FILTERS);
-                setApplied(EMPTY_FILTERS);
-              }}
-            >
-              Clear all
-            </Button>
-            <Button size="sm" variant="primary" onClick={() => setApplied(filters)}>
-              Apply filters
-            </Button>
-          </div>
-        </Card>
-      )}
-
-      {offline && (
-        <div
-          className="flex items-center gap-2.5 rounded-lg px-3.5 py-2.5 mb-3"
-          style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
-          role="status"
-        >
-          <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-            <path d="M12 18.5v.01M5 12.8a10 10 0 0114 0M2 9.3a15 15 0 0120 0" />
-          </svg>
-          <p className="text-[12.5px] leading-snug">
-            Offline — showing days cached on this device. Full history returns when you reconnect.
-          </p>
+          <Button
+            ref={filterToggle}
+            aria-expanded={showFilters}
+            aria-controls={showFilters ? 'history-filters' : undefined}
+            variant={showFilters || tags.length ? 'subtle' : 'secondary'}
+            onClick={() => setShowFilters((v) => !v)}
+          >
+            <SlidersHorizontal size={17} aria-hidden />
+            Filters{tags.length ? ' (' + tags.length + ')' : ''}
+          </Button>
         </div>
-      )}
-
-      {error ? (
-        <Card>
-          <EmptyState
-            title="Timeline unavailable"
-            description={error}
-            action={<Button variant="secondary" onClick={() => void load(1, true)}>Retry</Button>}
-          />
-        </Card>
-      ) : loading && visible.length === 0 ? (
-        <div className="space-y-2">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <Card key={i} className="flex items-center gap-4">
-              <Skeleton className="h-11 w-11 rounded-lg" />
-              <div className="flex-1 space-y-2">
-                <Skeleton className="h-3.5 w-32" />
-                <Skeleton className="h-3 w-48" />
+        {showFilters && (
+          <form
+            id="history-filters"
+            aria-label="Filter ledger days"
+            className="history-form card p-4 sm:p-5 animate-fade-rise"
+            onKeyDown={(e) => { if (e.key === 'Escape') closeFilters(); }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              setApplied({ ...filters, q: filters.q.trim() });
+              closeFilters();
+            }}
+          >
+            <div className="history-form-grid">
+              <div>
+                <Label htmlFor="f-from">From</Label>
+                <Input id="f-from" type="date" max={filters.to} value={filters.from}
+                  onChange={(e) => setFilters({ ...filters, from: e.target.value })} />
               </div>
-            </Card>
-          ))}
-        </div>
-      ) : visible.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={
-              <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-                <path d="M8 3v3M16 3v3M3.5 9h17M5 6h14a1.5 1.5 0 011.5 1.5v11A1.5 1.5 0 0119 20H5a1.5 1.5 0 01-1.5-1.5v-11A1.5 1.5 0 015 6z" />
-              </svg>
-            }
-            title={activeFilterCount > 0 ? 'No matching days' : 'No days recorded yet'}
-            description={
-              activeFilterCount > 0
-                ? 'No ledger days match this filter combination.'
-                : 'Your ledger days will appear here as you record them.'
-            }
-            action={
-              activeFilterCount > 0 ? (
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setFilters(EMPTY_FILTERS);
-                    setApplied(EMPTY_FILTERS);
-                  }}
-                >
-                  Clear filters
-                </Button>
+              <div>
+                <Label htmlFor="f-to">To</Label>
+                <Input id="f-to" type="date" min={filters.from} value={filters.to}
+                  onChange={(e) => setFilters({ ...filters, to: e.target.value })} />
+              </div>
+              <div>
+                <Label htmlFor="f-customer">Customer</Label>
+                <Select id="f-customer" value={filters.customerId}
+                  onChange={(e) => setFilters({ ...filters, customerId: e.target.value })}>
+                  <option value="">Any customer</option>
+                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </Select>
+              </div>
+              <div>
+                <Label htmlFor="f-status">Status</Label>
+                <Select id="f-status" value={filters.status}
+                  onChange={(e) => setFilters({ ...filters, status: e.target.value as StatusFilter })}>
+                  {Object.entries(STATUSES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </Select>
+              </div>
+              <div>
+                <Label htmlFor="f-field">Amount field</Label>
+                <Select id="f-field" value={filters.amountField}
+                  onChange={(e) => setFilters({ ...filters, amountField: e.target.value as AmountField })}>
+                  {Object.entries(AMOUNT_FIELDS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </Select>
+              </div>
+              <div>
+                <Label htmlFor="f-min">Min amount</Label>
+                <Input id="f-min" type="number" step="any" min="0" max={filters.maxAmount}
+                  inputMode="decimal" placeholder="0" value={filters.minAmount}
+                  onChange={(e) => setFilters({ ...filters, minAmount: e.target.value })} />
+              </div>
+              <div>
+                <Label htmlFor="f-max">Max amount</Label>
+                <Input id="f-max" type="number" step="any" min={filters.minAmount || 0}
+                  inputMode="decimal" placeholder="Any" value={filters.maxAmount}
+                  onChange={(e) => setFilters({ ...filters, maxAmount: e.target.value })} />
+              </div>
+            </div>
+            <footer>
+              <Button type="button" variant="ghost" onClick={clear}>Clear all</Button>
+              <Button type="submit" variant="primary">Apply filters</Button>
+            </footer>
+          </form>
+        )}
+        {tags.length > 0 && (
+          <div className="history-tags" role="group" aria-label="Applied filters">
+            {tags.map(({ text, reset }) => (
+              <button type="button" key={Object.keys(reset)[0]} aria-label={'Remove filter ' + text}
+                onClick={() => {
+                  setFilters({ ...filters, ...reset });
+                  setApplied({ ...applied, ...reset });
+                  filterToggle.current?.focus();
+                }}>
+                <span className="truncate">{text}</span> <X size={13} aria-hidden />
+              </button>
+            ))}
+          </div>
+        )}
+        {offline && (
+          <div className="history-banner" role="status">
+            <CloudOff size={18} aria-hidden />
+            <p>Full history is unavailable. Showing all days saved on this device without filters.</p>
+            <Button size="sm" loading={loading} onClick={() => void load(1, true)}>Retry</Button>
+          </div>
+        )}
+        {error ? (
+          <Card>
+            <EmptyState
+              icon={<CircleAlert size={22} />}
+              title="Timeline unavailable"
+              description={error}
+              action={<Button onClick={() => void load(1, true)}>Retry</Button>}
+            />
+          </Card>
+        ) : loading && visible.length === 0 ? (
+          <Card><LoadingRows count={6} /></Card>
+        ) : visible.length === 0 ? (
+          <Card>
+            <EmptyState
+              icon={<CalendarDays size={22} />}
+              title={offline ? 'No days saved on this device' : filtered ? 'No matching days' : 'No days recorded yet'}
+              description={offline ? 'Reconnect to see your full history.' : filtered
+                ? 'Try another search or remove a filter.' : 'Days appear here when you record them in the ledger.'}
+              action={filtered && !offline ? (
+                <Button onClick={clear}>Clear filters</Button>
               ) : (
                 <Button variant="primary" onClick={() => navigate('/ledger')}>Open today</Button>
-              )
-            }
-          />
-        </Card>
-      ) : (
-        <div className="space-y-5">
-          {grouped.map(([month, days]) => (
-            <div key={month}>
-              <p className="text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--text-3)] mb-2 px-1">
-                {month}
-              </p>
-              <div className="space-y-1.5">
-                {days.map((d) => (
-                  <DayRow key={d.date} item={d} onOpen={() => navigate(`/ledger?date=${d.date}`)} />
-                ))}
+              )}
+            />
+          </Card>
+        ) : (
+          <>
+            {grouped.map(([month, days]) => (
+              <section key={month} aria-label={month}>
+                <div className="history-month"><h2>{month}</h2></div>
+                <div className="card history-group">
+                  <div className="history-row history-head" aria-hidden>
+                    <span>Date</span><span>Completion</span>
+                    <span>INR</span><span>USDT</span><span>Final RUB</span><span>Extras</span>
+                  </div>
+                  <ul>
+                    {days.map((day) => <li key={day.date}><DayRow item={day} /></li>)}
+                  </ul>
+                </div>
+              </section>
+            ))}
+            {hasMore && (
+              <div className="flex justify-center mt-5">
+                <Button loading={loading} onClick={() => void load(page + 1, false)}>
+                  Load more
+                </Button>
               </div>
-            </div>
-          ))}
-
-          {hasMore && (
-            <div className="pt-1 flex justify-center">
-              <Button variant="secondary" loading={loading} onClick={() => void load(page + 1, false)}>
-                Load more
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+          </>
+        )}
+      </div>
     </Page>
   );
 }
 
-function Select({
-  id,
-  value,
-  onChange,
-  options,
-}: {
-  id?: string;
-  value: string;
-  onChange: (v: string) => void;
-  options: Array<{ value: string; label: string }>;
-}) {
+function DayRow({ item }: { item: TimelineDayItem }) {
+  const { date, totals, transactionCount: count } = item;
+  const off = item.status === 'DAY_OFF';
+  const pct = totals.rowCount ? Math.round(totals.completedCount / totals.rowCount * 100) : 0;
+  const today = date === localDateKey();
+  const caption = off
+    ? count ? count + (count === 1 ? ' preserved row' : ' preserved rows') : 'No trading'
+    : count ? formatNumber(count) + (count === 1 ? ' transaction' : ' transactions') : 'No entries';
   return (
-    <select
-      id={id}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="w-full h-11 px-3 rounded-md bg-[var(--surface-1)] text-[var(--text-1)] border border-[var(--border)] focus:outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] text-[14px]"
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function DayRow({ item, onOpen }: { item: TimelineDayItem; onOpen: () => void }) {
-  const isDayOff = item.status === 'DAY_OFF';
-  const pct =
-    item.totals.rowCount > 0
-      ? Math.round((item.totals.completedCount / item.totals.rowCount) * 100)
-      : 0;
-  /**
-   * A day that exists but holds nothing (auto-created, or every row deleted)
-   * is its own state (16 s6) - showing "0 transactions - 0% complete" next to
-   * a confident Rs 0.00 makes an untouched day look like a recorded loss.
-   */
-  const isEmptyDay = item.transactionCount === 0;
-
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className="w-full card px-3.5 py-3 flex items-center gap-3.5 text-left hover:bg-[var(--surface-2)] transition-colors"
-    >
-      <div
-        className="shrink-0 h-11 w-11 rounded-lg grid place-content-center text-center"
-        style={{ background: isDayOff ? 'var(--surface-3)' : 'var(--accent-soft)' }}
-      >
-        <span
-          className="num block text-[15px] font-semibold leading-none"
-          style={{ color: isDayOff ? 'var(--text-3)' : 'var(--accent)' }}
-        >
-          {Number(item.date.slice(8, 10))}
-        </span>
-        <span className="block text-[9.5px] uppercase tracking-wide mt-0.5 text-[var(--text-3)]">
-          {formatWeekday(item.date)}
-        </span>
-      </div>
-
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="text-[13.5px] font-medium text-[var(--text-1)]">
-            {formatDateMedium(item.date)}
-          </span>
-          {isDayOff && <Badge tone="warning">Day Off</Badge>}
+    <Link className="history-row history-day" to={'/ledger?date=' + date}>
+      <div className="history-date">
+        <time className="history-stamp" dateTime={date} aria-current={today ? 'date' : undefined}>
+          <b className="num">{Number(date.slice(-2))}</b>
+          {formatWeekday(date)}
+        </time>
+        <div>
+          <p>{today ? 'Today' : formatDateMedium(date)}</p>
+          <small>{caption}</small>
         </div>
-        <p className="text-[12px] text-[var(--text-3)] mt-0.5">
-          {isDayOff
-            ? item.transactionCount > 0
-              ? `${item.transactionCount} preserved row${item.transactionCount === 1 ? '' : 's'}`
-              : 'No trading'
-            : isEmptyDay
-              ? 'No entries recorded'
-              : `${item.transactionCount} transaction${item.transactionCount === 1 ? '' : 's'} · ${pct}% complete`}
-        </p>
       </div>
-
-      {!isDayOff && !isEmptyDay && (
-        <div className="hidden sm:flex flex-col items-end shrink-0">
-          <span className="num text-[13.5px] font-medium text-[var(--text-1)]">
-            {formatMoney(item.totals.totalInr, 'INR')}
-          </span>
-          <span className="num text-[11.5px] text-[var(--text-3)]">
-            {formatMoney(item.totals.totalUsdt, 'USDT')}
-          </span>
+      {off ? (
+        <div className="history-status">
+          <StatusBadge tone="warning" icon={<CalendarOff size={13} aria-hidden />}>Day Off</StatusBadge>
         </div>
+      ) : count > 0 && (
+        <>
+          <div className="history-status">
+            {totals.completedCount === count ? (
+              <StatusBadge tone="success" icon={<CircleCheck size={13} aria-hidden />}>Done</StatusBadge>
+            ) : (
+              <>
+                <span className="history-meter" aria-hidden><span style={{ width: pct + '%' }} /></span>
+                <span className="num">{pct}%<span className="sr-only"> complete</span></span>
+              </>
+            )}
+          </div>
+          <dl>
+            <div className="history-amount"><dt>INR</dt><dd className="num">{formatMoney(totals.totalInr)}</dd></div>
+            <div className="history-amount"><dt>USDT</dt><dd className="num">{formatMoney(totals.totalUsdt, 'USDT')}</dd></div>
+            <div className="history-amount"><dt>Final RUB</dt><dd className="num">{formatMoney(totals.totalRub, 'RUB')}</dd></div>
+            <div className="history-amount"><dt>Extras</dt><dd className="num">{formatMoney(totals.totalExtras, 'EXTRAS')}</dd></div>
+          </dl>
+        </>
       )}
-
-      <svg viewBox="0 0 24 24" className="h-4 w-4 text-[var(--text-3)] shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M9 5l7 7-7 7" />
-      </svg>
-    </button>
+      <ChevronRight size={17} aria-hidden />
+    </Link>
   );
-}
-
-function countActive(f: Filters): number {
-  let n = 0;
-  if (f.from) n++;
-  if (f.to) n++;
-  if (f.customerId) n++;
-  if (f.status !== 'ANY') n++;
-  if (f.minAmount || f.maxAmount) n++;
-  if (f.q) n++;
-  return n;
 }
 
 function groupByMonth(items: TimelineDayItem[]): Array<[string, TimelineDayItem[]]> {

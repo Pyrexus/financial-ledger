@@ -6,7 +6,7 @@
  * something needs attention. Never a modal, never a blocking banner.
  */
 import { useEffect, useState } from 'react';
-import { cn } from '../lib/cn';
+import { CloudCheck, CloudAlert, CloudOff, LoaderCircle } from 'lucide-react';
 import { formatRelative } from '../lib/format';
 import { getSyncEngine, type SyncState } from '../offline/sync-engine';
 import { retryAllFailed } from '../offline/queue';
@@ -90,23 +90,7 @@ export function SyncStatusPill({ compact }: { compact?: boolean }) {
               ? 'Not yet synced'
               : 'Up to date';
 
-  const color =
-    tone === 'warning'
-      ? 'var(--warning)'
-      : tone === 'danger'
-        ? 'var(--danger)'
-        : tone === 'info'
-          ? 'var(--info)'
-          : 'var(--success)';
-  const bg =
-    tone === 'warning'
-      ? 'var(--warning-soft)'
-      : tone === 'danger'
-        ? 'var(--danger-soft)'
-        : tone === 'info'
-          ? 'var(--info-soft)'
-          : 'var(--success-soft)';
-
+  const Icon = offline ? CloudOff : failed ? CloudAlert : syncing ? LoaderCircle : CloudCheck;
   const onRetry = async () => {
     if (!db) return;
     const n = await retryAllFailed(db);
@@ -118,24 +102,15 @@ export function SyncStatusPill({ compact }: { compact?: boolean }) {
     <button
       type="button"
       onClick={failed ? onRetry : () => void getSyncEngine()?.flush()}
-      title={state.lastError ?? label}
-      aria-label={label}
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-full border border-transparent',
-        'transition-colors duration-200 font-medium whitespace-nowrap',
-        compact ? 'h-7 px-2.5 text-[11.5px]' : 'w-full h-8 px-3 text-[12px] justify-start',
-      )}
-      style={{ background: bg, color }}
+      title={state.lastError || (offline
+        ? state.pending + ' changes saved locally. Sync resumes when online.'
+        : state.lastSyncAt ? 'Last synced ' + formatRelative(state.lastSyncAt) : 'Sync now')}
+      aria-label={label + (failed ? ' · retry failed changes' : ' · sync now')}
+      className="sync-state"
+      data-tone={tone}
     >
-      {syncing && !offline ? (
-        <span
-          aria-hidden
-          className="animate-spin-slow h-2.5 w-2.5 rounded-full border-2 border-current border-r-transparent"
-        />
-      ) : (
-        <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
-      )}
-      {label}
+      <Icon aria-hidden size={18} className={syncing && !offline && !failed ? 'animate-spin-slow' : undefined} />
+      <span aria-live="polite">{label}</span>
     </button>
   );
 }
@@ -167,9 +142,7 @@ export function OfflineBanner() {
       style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
       role="status"
     >
-      <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-        <path d="M12 18.5v.01M5 12.8a10 10 0 0114 0M2 9.3a15 15 0 0120 0M8.5 16.2a5.5 5.5 0 017 0" />
-      </svg>
+      <CloudOff size={18} aria-hidden />
       <p className="text-[12.5px] leading-snug">
         <span className="font-semibold">Working offline.</span> Your entries are saved on this
         device and will sync automatically when you reconnect

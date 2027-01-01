@@ -9,10 +9,10 @@ import { Link, useNavigate, useSearchParams, useLocation } from 'react-router-do
 import { loginSchema, type LoginInput } from '../../../shared/validation';
 import type { SessionUser } from '../../../shared/types';
 import { ApiError, apiPost } from '../../lib/api';
-import { Button, FieldError, Input, Label } from '../../components/ui/primitives';
+import { Button } from '../../components/ui/primitives';
 import { useSession } from '../../hooks/use-session';
 import { AuthLayout } from './AuthLayout';
-import { PasswordInput } from './PasswordInput';
+import { AuthField, AuthNotice, AuthSubmit } from './AuthControls';
 
 export function LoginPage() {
   const navigate = useNavigate();
@@ -88,87 +88,45 @@ export function LoginPage() {
 
   return (
     <AuthLayout
-      title="Sign in"
-      subtitle="Access your private transaction ledger."
+      title="Welcome back"
+      subtitle="Sign in to your private ledger."
+      showReset
       footer={
-        <div className="space-y-2">
-          <p>
-            Forgot your password?{' '}
-            <Link to="/forgot-password" className="text-[var(--accent)] font-medium hover:underline">
-              Reset password
-            </Link>
-          </p>
-          <p>
-            Need an account?{' '}
-            <Link to="/signup" className="text-[var(--accent)] font-medium hover:underline">
-              Request access
-            </Link>
-          </p>
-          <p className="text-[12px]">
-            <Link to="/owner/login" className="text-[var(--text-3)] hover:text-[var(--text-2)] hover:underline">
-              Owner sign-in
-            </Link>
-          </p>
-        </div>
+        <p>
+          Need an account? <Link to="/signup">Request access</Link>
+        </p>
       }
     >
-      <form onSubmit={onSubmit} noValidate className="space-y-4">
-        {activeError && (
-          <div
-            role="alert"
-            className="rounded-md px-3.5 py-3 text-[13px] leading-snug"
-            style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
-          >
-            {activeError}
-          </div>
-        )}
-
-        <div>
-          <Label htmlFor="email" required>Email</Label>
-          <Input
-            id="email"
-            type="email"
-            autoComplete="email"
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder="you@example.com"
-            invalid={Boolean(errors.email)}
-            {...register('email')}
-          />
-          <FieldError>{errors.email?.message}</FieldError>
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between">
-            <Label htmlFor="password" required>Password</Label>
-            <Link to="/forgot-password" className="text-[12px] text-[var(--accent)] font-medium hover:underline">
-              Forgot password?
-            </Link>
-          </div>
-          <PasswordInput
-            id="password"
-            autoComplete="current-password"
-            invalid={Boolean(errors.password)}
-            {...register('password')}
-          />
-          <FieldError>{errors.password?.message}</FieldError>
-        </div>
-
-        <Button type="submit" variant="primary" size="lg" className="w-full" loading={isSubmitting}>
-          Sign in
-        </Button>
-
-        <div className="flex items-center gap-3 py-1">
-          <span className="h-px flex-1 bg-[var(--border)]" />
-          <span className="text-[11.5px] text-[var(--text-3)]">or</span>
-          <span className="h-px flex-1 bg-[var(--border)]" />
-        </div>
-
+      <form onSubmit={onSubmit} noValidate>
+        <AuthNotice>{activeError}</AuthNotice>
+        <AuthField
+          id="email"
+          type="email"
+          label="Email"
+          autoComplete="email"
+          autoCapitalize="none"
+          spellCheck={false}
+          placeholder="you@example.com"
+          error={errors.email}
+          {...register('email')}
+        />
+        <AuthField
+          id="password"
+          type="password"
+          label="Password"
+          autoComplete="current-password"
+          placeholder="Enter your password"
+          action={<Link to="/forgot-password">Forgot password?</Link>}
+          error={errors.password}
+          {...register('password')}
+        />
+        <AuthSubmit busy={isSubmitting} pending="Signing in…">Sign in</AuthSubmit>
+        <div className="auth-divider">or</div>
         <Button
           type="button"
           variant="secondary"
           size="lg"
-          className="w-full"
+          disabled={isSubmitting}
           onClick={() => {
             window.location.href = '/api/auth/google/start';
           }}

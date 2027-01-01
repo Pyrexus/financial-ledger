@@ -4,12 +4,14 @@
  * audit_logs server-side, so nothing here needs redaction at render time.
  */
 import { useCallback, useEffect, useState } from 'react';
+import { ChevronLeft, ChevronRight, CircleCheck, CircleX, ClipboardList, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import type { AuditEntry, ListResponse, OwnerUserRow } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
-import { Badge, Button, Card, EmptyState, Input, Label, Skeleton } from '../../components/ui/primitives';
+import { Badge, Button, Card, EmptyState, Input, Label } from '../../components/ui/primitives';
 import { apiGet } from '../../lib/api';
-import { formatDateTime } from '../../lib/format';
+import { formatDateTime, formatNumber } from '../../lib/format';
+import { LoadingRows, OwnerList, OwnerSelect, QueryNotice } from './OwnerUI';
 
 const ACTION_GROUPS = [
   { value: '', label: 'All actions' },
@@ -34,7 +36,7 @@ export function OwnerAudit() {
     setPage(1);
   }, [from, to, userId, action]);
 
-  const { data: users } = useQuery({
+  const users = useQuery({
     queryKey: ['owner', 'users'],
     queryFn: () => apiGet<{ items: OwnerUserRow[] }>('/api/owner/users'),
   });
@@ -48,122 +50,118 @@ export function OwnerAudit() {
     return qs.toString();
   }, [page, from, to, userId, action]);
 
-  const { data, isLoading } = useQuery({
+  const audit = useQuery({
     queryKey: ['owner', 'audit', buildQs()],
     queryFn: () => apiGet<ListResponse<AuditEntry>>(`/api/owner/audit?${buildQs()}`),
   });
 
+  const { data, isLoading } = audit;
   const items = data?.items ?? [];
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1;
 
   return (
-    <Page title="Audit log" subtitle={data ? `${data.total} entries` : undefined}>
-      <Card className="mb-3">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div>
+    <Page
+      title="Audit Log"
+      subtitle={data ? `${formatNumber(data.total)} ${data.total === 1 ? 'entry' : 'entries'}` : undefined}
+      actions={(from || to || userId || action) && (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            setFrom('');
+            setTo('');
+            setUserId('');
+            setAction('');
+          }}
+        >
+          <X aria-hidden size={15} />
+          Clear filters
+        </Button>
+      )}
+    >
+      <QueryNotice query={users} resource="the user list" />
+      <div role="group" aria-label="Audit filters" className="glass mb-5 rounded-[var(--radius-lg)] p-4 sm:p-5">
+        <div className="grid gap-3 min-[375px]:grid-cols-2 lg:grid-cols-4">
+          <div className="min-w-0">
             <Label htmlFor="a-from">From</Label>
-            <Input id="a-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+            <Input id="a-from" type="date" className="max-sm:px-2" value={from} onChange={(e) => setFrom(e.target.value)} />
           </div>
-          <div>
+          <div className="min-w-0">
             <Label htmlFor="a-to">To</Label>
-            <Input id="a-to" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+            <Input id="a-to" type="date" className="max-sm:px-2" value={to} onChange={(e) => setTo(e.target.value)} />
           </div>
-          <div>
+          <div className="min-w-0">
             <Label htmlFor="a-user">User</Label>
-            <select
-              id="a-user"
-              value={userId}
-              onChange={(e) => setUserId(e.target.value)}
-              className="w-full h-11 px-3 rounded-md bg-[var(--surface-1)] text-[var(--text-1)] border border-[var(--border)] text-[14px] focus:outline-none focus:border-[var(--accent)]"
-            >
+            <OwnerSelect id="a-user" value={userId} onChange={(e) => setUserId(e.target.value)}>
               <option value="">All users</option>
-              {users?.items.map((u) => (
+              {users.data?.items.map((u) => (
                 <option key={u.id} value={u.id}>
                   {u.displayName || u.email}
                 </option>
               ))}
-            </select>
+            </OwnerSelect>
           </div>
-          <div>
+          <div className="min-w-0">
             <Label htmlFor="a-action">Action</Label>
-            <select
-              id="a-action"
-              value={action}
-              onChange={(e) => setAction(e.target.value)}
-              className="w-full h-11 px-3 rounded-md bg-[var(--surface-1)] text-[var(--text-1)] border border-[var(--border)] text-[14px] focus:outline-none focus:border-[var(--accent)]"
-            >
+            <OwnerSelect id="a-action" value={action} onChange={(e) => setAction(e.target.value)}>
               {ACTION_GROUPS.map((g) => (
                 <option key={g.value} value={g.value}>
                   {g.label}
                 </option>
               ))}
-            </select>
+            </OwnerSelect>
           </div>
         </div>
-        {(from || to || userId || action) && (
-          <div className="flex justify-end mt-3 pt-3 border-t border-[var(--border)]">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setFrom('');
-                setTo('');
-                setUserId('');
-                setAction('');
-              }}
-            >
-              Clear filters
-            </Button>
-          </div>
-        )}
-      </Card>
+      </div>
 
-      <Card padded={false}>
-        {isLoading ? (
-          <div className="p-4 space-y-2">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-9" />
-            ))}
-          </div>
-        ) : items.length === 0 ? (
-          <EmptyState title="No audit entries" description="No activity matches these filters." />
-        ) : (
-          <div className="divide-y divide-[var(--border)]">
-            {items.map((e) => (
-              <div key={e.id} className="flex items-start gap-3 px-4 py-2.5">
-                <span
-                  aria-hidden
-                  className="mt-[7px] h-1.5 w-1.5 rounded-full shrink-0"
-                  style={{ background: e.result === 'FAILURE' ? 'var(--danger)' : 'var(--success)' }}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[12.5px] font-medium text-[var(--text-1)] font-mono">
-                      {e.action}
-                    </span>
+      <QueryNotice query={audit} resource="the audit log" />
+      {isLoading ? (
+        <Card><LoadingRows count={8} /></Card>
+      ) : data ? (
+        <Card padded={false} className="overflow-hidden">
+          {items.length === 0 ? (
+            <EmptyState
+              icon={<ClipboardList aria-hidden size={22} />}
+              title="No audit entries"
+              description={(from || to || userId || action) ? 'No activity matches these filters.' : 'No activity has been recorded.'}
+            />
+          ) : (
+            <OwnerList variant="audit" label="Audit entries" headings={['Action', 'Actor and resource', 'Time', 'Result']}>
+              {items.map((e) => (
+                <li key={e.id} className="owner-row">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code className="min-w-0 font-mono text-[12px] font-semibold">{e.action}</code>
                     {e.scope === 'GLOBAL' && <Badge tone="accent">Global</Badge>}
-                    {e.result === 'FAILURE' && <Badge tone="danger">Failure</Badge>}
                   </div>
-                  <p className="text-[11.5px] text-[var(--text-3)] mt-0.5 truncate">
-                    {e.actorEmail ?? 'system'} · {e.resourceType}
-                    {e.resourceId ? ` · ${e.resourceId.slice(0, 8)}…` : ''}
-                  </p>
-                </div>
-                <span className="text-[11.5px] text-[var(--text-3)] shrink-0 hidden sm:block">
-                  {formatDateTime(e.createdAt)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
+                  <div className="owner-context">
+                    <p className="text-[13px] font-medium">{e.actorEmail ?? 'System'}</p>
+                    <p className="mt-0.5 text-[12px] text-[var(--text-3)]">
+                      {e.resourceType}
+                      {e.resourceId && <span className="font-mono"> · {e.resourceId.slice(0, 8)}…</span>}
+                    </p>
+                  </div>
+                  <time className="text-[12px] tabular-nums text-[var(--text-2)]" dateTime={new Date(e.createdAt).toISOString()}>
+                    {formatDateTime(e.createdAt)}
+                  </time>
+                  <span className="owner-outcome">
+                    {e.result === 'FAILURE'
+                      ? <Badge tone="danger"><CircleX size={13} aria-hidden />Failure</Badge>
+                      : <Badge tone="success"><CircleCheck size={13} aria-hidden />Success</Badge>}
+                  </span>
+                </li>
+              ))}
+            </OwnerList>
+          )}
+        </Card>
+      ) : null}
 
       {totalPages > 1 && (
-        <div className="flex items-center justify-between mt-3">
+        <nav aria-label="Audit pages" className="mt-4 flex flex-wrap items-center justify-between gap-2">
           <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+            <ChevronLeft size={15} aria-hidden />
             Previous
           </Button>
-          <span className="text-[12.5px] text-[var(--text-3)]">
+          <span aria-live="polite" className="text-[12px] tabular-nums text-[var(--text-3)]">
             Page {page} of {totalPages}
           </span>
           <Button
@@ -173,8 +171,9 @@ export function OwnerAudit() {
             onClick={() => setPage((p) => p + 1)}
           >
             Next
+            <ChevronRight size={15} aria-hidden />
           </Button>
-        </div>
+        </nav>
       )}
     </Page>
   );

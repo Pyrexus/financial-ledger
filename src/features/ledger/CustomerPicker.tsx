@@ -1,111 +1,195 @@
-/**
- * Inline customer autocomplete (08-customer-system.txt section 3).
- *
- * Search runs against the local Dexie cache so it works offline and feels
- * instant. Linking fills customer_id AND the name snapshot; the snapshot is
- * historical and is never rewritten by a later rename (08 s4).
- */
-import { useEffect, useMemo, useState } from 'react';
+/** Offline suggestions stay anchored to the active, editable name input. */
+import {
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+} from 'react';
+import { Link2, UserRoundPlus } from 'lucide-react';
 import type { LocalCustomer, LocalTransaction } from '../../../shared/types';
-import { cn } from '../../lib/cn';
 import { useSession } from '../../hooks/use-session';
 import { Popover } from '../../components/ui/overlays';
+import { AvatarChip } from '../../components/ui/shell-primitives';
 import { createCustomerLocal, searchCustomersLocal } from '../../offline/ledger-repo';
+import { acceptCustomerName } from './cells';
 
-export function CustomerPicker({
-  state,
-  onClose,
-  onPick,
-}: {
+interface CustomerPickerProps {
   state: { row: LocalTransaction; anchor: HTMLElement } | null;
   onClose: () => void;
   onPick: (customer: LocalCustomer) => void;
-}) {
+}
+
+export function CustomerPicker({ state, ...events }: CustomerPickerProps) {
+  if (!state) return null;
+  const input = state.anchor instanceof HTMLInputElement
+    ? state.anchor
+    : state.anchor.querySelector('input');
+  if (!input) return null;
+  return <Suggestions key={state.row.id} input={input} row={state.row} {...events} />;
+}
+
+function Suggestions({
+  input, row, onClose, onPick,
+}: Omit<CustomerPickerProps, 'state'> & { input: HTMLInputElement; row: LocalTransaction }) {
   const { db, user } = useSession();
-  const [results, setResults] = useState<LocalCustomer[]>([]);
-  const query = state?.row.customerNameSnapshot ?? '';
+  const anchorRef = useMemo(() => ({ current: input }), [input]);
+  const listId = useId();
+  const [search, setSearch] = useState<{ query: string; items: LocalCustomer[] }>();
+  const [active, setActive] = useState(-1);
+  const [error, setError] = useState('');
+  const creating = useRef(false);
+
+  // Only this popover re-renders while searching. A draft does not need to
+  // be saved, or passed through the page and every row, to update matches.
+  const subscribe = useCallback((notify: () => void) => {
+    input.addEventListener('input', notify);
+    return () => input.removeEventListener('input', notify);
+  }, [input]);
+  const query = useSyncExternalStore(subscribe, () => input.value).trim();
 
   useEffect(() => {
-    if (!db || !state) {
-      setResults([]);
-      return;
-    }
+    if (!db) return;
     let cancelled = false;
-    void searchCustomersLocal(db, query, 6).then((r) => {
-      if (!cancelled) setResults(r);
+    setError('');
+    setActive(-1);
+    void searchCustomersLocal(db, query, 6).then((items) => {
+      if (!cancelled) setSearch({ query, items });
+    }).catch(() => {
+      if (!cancelled) setError('Could not load customers on this device.');
     });
+    return () => { cancelled = true; };
+  }, [db, query]);
+
+  const ready = search?.query === query;
+  const items = ready ? search.items : [];
+  const linkedName = row.customerId && row.customerNameSnapshot?.trim().toLowerCase() === query.toLowerCase();
+  const canCreate = ready && !linkedName && query.length >= 2 &&
+    !items.some((customer) => customer.name.toLowerCase() === query.toLowerCase());
+  const count = items.length + Number(canCreate);
+  const visible = Boolean(count || error || (ready && query && !linkedName));
+  const selected = active < count ? active : -1;
+
+  async function pick(index: number) {
+    if (creating.current) return;
+    let customer = items[index];
+    if (!customer && index === items.length && canCreate && db && user) {
+      creating.current = true;
+      try {
+        customer = await createCustomerLocal(db, user.id, { name: query });
+      } catch {
+        setError('Could not create that customer. Try again.');
+        return;
+      } finally {
+        creating.current = false;
+      }
+    }
+    if (!customer || input !== document.activeElement || query !== input.value.trim()) return;
+    acceptCustomerName(input, customer.name);
+    onPick(customer);
+  }
+
+  useLayoutEffect(() => {
+    input.setAttribute('data-picker-open', '');
+    input.addEventListener('blur', onClose);
     return () => {
-      cancelled = true;
+      input.removeEventListener('blur', onClose);
+      input.removeAttribute('data-picker-open');
+      input.removeAttribute('aria-controls');
+      input.removeAttribute('aria-activedescendant');
+      input.setAttribute('aria-expanded', 'false');
     };
-  }, [db, state, query]);
+  }, [input, onClose]);
 
-  const anchorRef = useMemo(
-    () => ({ current: state?.anchor ?? null }) as React.RefObject<HTMLElement>,
-    [state],
-  );
+  useLayoutEffect(() => {
+    input.setAttribute('aria-expanded', String(visible));
+    if (visible) input.setAttribute('aria-controls', listId);
+    else input.removeAttribute('aria-controls');
+    if (selected >= 0) {
+      const id = listId + '-' + selected;
+      input.setAttribute('aria-activedescendant', id);
+      document.getElementById(id)?.scrollIntoView({ block: 'nearest' });
+    } else {
+      input.removeAttribute('aria-activedescendant');
+    }
 
-  const exactMatch = results.some(
-    (r) => r.name.toLowerCase() === query.trim().toLowerCase(),
-  );
-  const canCreate = query.trim().length >= 2 && !exactMatch;
+    // Plain arrows and Enter belong to the grid until Alt+Down explicitly
+    // moves the virtual focus into the list. DOM focus stays in the input.
+    function onKey(e: KeyboardEvent) {
+      if (e.isComposing || e.shiftKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'ArrowDown' && (e.altKey || selected >= 0)) {
+        if (count) setActive((selected + 1) % count);
+      } else if (e.key === 'ArrowUp' && selected >= 0) {
+        setActive((selected + count - 1) % count);
+      } else if (e.key === 'Enter' && selected >= 0) {
+        void pick(selected);
+      } else if (e.key === 'Escape' && selected >= 0) {
+        onClose();
+      } else {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    }
 
-  if (!state) return null;
+    input.addEventListener('keydown', onKey);
+    return () => input.removeEventListener('keydown', onKey);
+  });
+
+  if (!visible) return null;
 
   return (
-    <Popover open onClose={onClose} anchorRef={anchorRef} align="start" width={280}>
-      {results.length === 0 && !canCreate ? (
-        <p className="text-[12.5px] text-[var(--text-3)] px-1 py-2">
-          {query.trim() ? 'No matching customers' : 'Start typing to search customers'}
-        </p>
-      ) : (
-        <div className="space-y-0.5 max-h-[248px] overflow-y-auto">
-          {results.map((c) => (
+    <Popover
+      open
+      onClose={onClose}
+      anchorRef={anchorRef}
+      align="start"
+      width={296}
+      focusOnOpen={false}
+      label="Customer suggestions"
+    >
+      <div className="ledger-customer-picker" onMouseDown={(e) => e.preventDefault()}>
+        <div id={listId} role="listbox" aria-label="Customers" className="ledger-suggestions">
+          {items.map((customer, i) => (
             <button
-              key={c.id}
+              key={customer.id}
+              id={listId + '-' + i}
               type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onPick(c)}
-              className={cn(
-                'w-full flex items-center gap-2.5 px-2 py-2 rounded-md text-left',
-                'hover:bg-[var(--surface-2)] transition-colors',
-                state.row.customerId === c.id && 'bg-[var(--accent-soft)]',
-              )}
+              role="option"
+              aria-selected={selected === i}
+              tabIndex={-1}
+              onClick={() => void pick(i)}
             >
-              <span className="min-w-0 flex-1">
-                <span className="block text-[13px] text-[var(--text-1)] truncate">{c.name}</span>
-                {c.phone && (
-                  <span className="block text-[11.5px] text-[var(--text-3)] truncate">{c.phone}</span>
-                )}
+              <AvatarChip name={customer.name} size="sm" />
+              <span className="ledger-suggestion-name">
+                <span>{customer.name}</span>
+                {customer.phone && <small>{customer.phone}</small>}
               </span>
-              {state.row.customerId === c.id && (
-                <span className="text-[10.5px] font-semibold text-[var(--accent)] shrink-0">
-                  LINKED
-                </span>
-              )}
+              {row.customerId === customer.id && <Link2 size={15} aria-label="Linked customer" />}
             </button>
           ))}
-
           {canCreate && (
             <button
+              id={listId + '-' + items.length}
               type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                if (!db || !user) return;
-                void createCustomerLocal(db, user.id, { name: query.trim() }).then(onPick);
-              }}
-              className="w-full flex items-center gap-2 px-2 py-2 rounded-md text-left text-[13px] text-[var(--accent)] hover:bg-[var(--surface-2)] transition-colors"
+              role="option"
+              aria-selected={selected === items.length}
+              tabIndex={-1}
+              onClick={() => void pick(items.length)}
+              className="ledger-create-customer"
             >
-              <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-              <span className="truncate">Create “{query.trim()}”</span>
+              <UserRoundPlus size={17} aria-hidden />
+              <span>Create “{query}”</span>
             </button>
           )}
         </div>
-      )}
-      <p className="mt-2 pt-2 border-t border-[var(--border)] text-[11px] text-[var(--text-3)] px-1">
-        Linking keeps a historical name snapshot on this row.
-      </p>
+        {error ? (
+          <p className="ledger-picker-error" role="alert">{error}</p>
+        ) : count === 0 ? (
+          <p className="ledger-picker-hint">No matching customers</p>
+        ) : (
+          <p className="ledger-picker-hint">
+            <span>Alt + ↓ to choose · Enter to link</span>
+            Linking keeps the name recorded on this row.
+          </p>
+        )}
+      </div>
     </Popover>
   );
 }

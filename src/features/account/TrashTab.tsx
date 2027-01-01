@@ -3,12 +3,15 @@
  * explicit and irreversible, and the Worker refuses to purge anything that
  * is not already soft-deleted.
  */
+import { RotateCcw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ListResponse, Transaction } from '../../../shared/types';
-import { Button, Card, EmptyState, SectionTitle, Skeleton } from '../../components/ui/primitives';
+import { AvatarChip } from '../../components/ui/shell-primitives';
+import { LoadingRows, QueryNotice } from '../../components/ui/query-states';
+import { Button, Card, EmptyState, SectionTitle } from '../../components/ui/primitives';
 import { ConfirmDialog, useToast } from '../../components/ui/overlays';
-import { apiDelete, apiGet, apiPost } from '../../lib/api';
+import { ApiError, apiDelete, apiGet, apiPost } from '../../lib/api';
 import { formatDateMedium, formatMoney, formatRelative } from '../../lib/format';
 
 export function TrashTab() {
@@ -16,13 +19,18 @@ export function TrashTab() {
   const { toast } = useToast();
   const [purgeTarget, setPurgeTarget] = useState<Transaction | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const trash = useQuery({
     queryKey: ['trash'],
     queryFn: () => apiGet<ListResponse<Transaction>>('/api/transactions/trash?pageSize=100'),
   });
 
   const restore = useMutation({
     mutationFn: (id: string) => apiPost(`/api/transactions/${id}/restore`),
+    onError: (e) => toast({
+      title: 'Could not restore the row',
+      description: e instanceof ApiError ? e.message : 'Try again in a moment.',
+      tone: 'danger',
+    }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['trash'] });
       toast({ title: 'Row restored', description: 'It is back on its original day.', tone: 'success' });
@@ -31,6 +39,11 @@ export function TrashTab() {
 
   const purge = useMutation({
     mutationFn: (id: string) => apiDelete(`/api/transactions/${id}/purge`),
+    onError: (e) => toast({
+      title: 'Could not delete the row',
+      description: e instanceof ApiError ? e.message : 'Try again in a moment.',
+      tone: 'danger',
+    }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['trash'] });
       setPurgeTarget(null);
@@ -38,66 +51,64 @@ export function TrashTab() {
     },
   });
 
-  const items = data?.items ?? [];
-
+  const { data, isLoading } = trash;
   return (
     <Card>
       <SectionTitle
         title="Trash"
-        subtitle="Deleted rows are kept here so nothing is ever lost by accident"
+        subtitle="Restore a deleted row to its original day or delete it permanently."
       />
-
-      {isLoading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Skeleton key={i} className="h-12" />
-          ))}
-        </div>
-      ) : items.length === 0 ? (
+      <QueryNotice query={trash} resource="deleted rows" />
+      {isLoading && <LoadingRows count={3} />}
+      {data && (data.items.length === 0 ? (
         <EmptyState
-          icon={
-            <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4.5A.5.5 0 019.5 4h5a.5.5 0 01.5.5V7" />
-            </svg>
-          }
+          icon={<Trash2 size={22} />}
           title="Trash is empty"
-          description="Rows you delete from the ledger appear here and can be restored."
+          description="Rows you delete from the ledger will appear here."
         />
       ) : (
-        <div className="divide-y divide-[var(--border)] -mx-1">
-          {items.map((t) => (
-            <div key={t.id} className="flex items-center gap-3 px-1 py-3">
-              <div className="min-w-0 flex-1">
-                <p className="text-[13.5px] text-[var(--text-1)] truncate">
-                  {t.customerNameSnapshot ?? 'Unnamed row'}
-                </p>
-                <p className="text-[12px] text-[var(--text-3)] mt-0.5">
-                  {t.date ? formatDateMedium(t.date) : '—'} · {formatMoney(t.inrAmount, 'INR')} ·
-                  deleted {formatRelative(t.deletedAt)}
+        <ul aria-label="Deleted rows" className="divide-y divide-line border-t border-line">
+          {data.items.map((t) => (
+            <li key={t.id} className="account-log account-trash-row">
+              <AvatarChip name={t.customerNameSnapshot} />
+              <div>
+                <p className="text-sm font-semibold">{t.customerNameSnapshot || 'Unnamed row'}</p>
+                <p className="mt-1 text-xs text-content-3">
+                  {t.date && formatDateMedium(t.date)}{t.date && ' · '}Deleted {formatRelative(t.deletedAt)}
                 </p>
               </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={restore.isPending && restore.variables === t.id}
-                onClick={() => restore.mutate(t.id)}
-              >
-                Restore
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setPurgeTarget(t)}>
-                Delete
-              </Button>
-            </div>
+              <span className="num">{formatMoney(t.inrAmount, 'INR')}</span>
+              <div className="account-trash-actions flex items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={restore.isPending || purge.isPending}
+                  loading={restore.isPending && restore.variables === t.id}
+                  onClick={() => restore.mutate(t.id)}
+                >
+                  {!(restore.isPending && restore.variables === t.id) && <RotateCcw aria-hidden size={15} />}
+                  Restore
+                </Button>
+                <Button
+                  size="sm" variant="ghost" className="text-danger"
+                  disabled={restore.isPending || purge.isPending}
+                  onClick={() => setPurgeTarget(t)}
+                >
+                  Delete
+                </Button>
+              </div>
+            </li>
           ))}
-        </div>
-      )}
+        </ul>
+      ))}
 
       <ConfirmDialog
         open={Boolean(purgeTarget)}
         onClose={() => setPurgeTarget(null)}
         onConfirm={() => purgeTarget && purge.mutate(purgeTarget.id)}
         title="Permanently delete this row?"
-        description="This cannot be undone. The row will be removed from the database entirely."
+        description={(purgeTarget?.customerNameSnapshot || 'Unnamed row') +
+          (purgeTarget?.date ? ' · ' + formatDateMedium(purgeTarget.date) : '') +
+          '. This removes the row from the database and cannot be undone.'}
         confirmLabel="Delete forever"
         destructive
         loading={purge.isPending}
