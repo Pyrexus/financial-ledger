@@ -1,33 +1,26 @@
 /**
- * THE DAILY LEDGER TABLE - the centerpiece surface (16 section 7).
- *
- *  - sticky header row
- *  - pinned Sr Number + Customer Name group on horizontal scroll
- *  - large custom checkboxes, compact note affordance
- *  - calm Incomplete / Ready / Completed row language (left stripe + dot)
- *  - Tab / Enter / arrow keyboard grid with auto-focus on new rows
- *  - row actions always visible on touch (never hover-only, 18 s4)
- *
- * All edits go through ledger-repo -> Dexie -> sync queue. No write on this
- * screen ever blocks on the network.
+ * One set of editable rows for the spreadsheet and the small-screen cards.
+ * The ledger page owns every write, including append, undo and note changes.
  */
-import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { cn } from '../../lib/cn';
-import { formatMoney } from '../../lib/format';
-import type { ColumnDefinition, LocalTransaction } from '../../../shared/types';
-import { Checkbox } from '../../components/ui/primitives';
 import {
-  MoneyCell,
-  NoteButton,
-  RowSyncIndicator,
-  StatusStripe,
-  TextCell,
-  statusLabel,
-  type CellCoords,
+  memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type KeyboardEvent,
+} from 'react';
+import { Link2, Trash2, UserRound } from 'lucide-react';
+import { missingCompletionFields } from '../../../shared/business-rules';
+import type { ColumnDefinition, LocalTransaction } from '../../../shared/types';
+import { useToast } from '../../components/ui/overlays';
+import { Checkbox } from '../../components/ui/primitives';
+import { AvatarChip } from '../../components/ui/shell-primitives';
+import { formatMoney } from '../../lib/format';
+import {
+  MoneyCell, NoteButton, RowSyncIndicator, TextCell, statusLabel, type CellCoords,
 } from './cells';
+import './grid.css';
 
 export interface LedgerTableProps {
   rows: LocalTransaction[];
+  targetRowId?: string | null;
   customColumns: ColumnDefinition[];
   readOnly?: boolean;
   onEdit: (id: string, patch: Record<string, unknown>) => void;
@@ -43,134 +36,174 @@ function toNumber(v: string | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** Column widths - pinned group sizing must match the sticky offsets. */
-const W_SR = 56;
-const W_NAME = 168;
+const amounts = [
+  { field: 'inrAmount', label: 'INR' },
+  { field: 'usdtAmount', label: 'USDT' },
+  { field: 'finalRubAmount', label: 'Final RUB' },
+  { field: 'extrasAmount', label: 'Extras' },
+] as const;
+
+function customWidth(c: ColumnDefinition) {
+  if (c.type === 'NUMBER' || c.type === 'CURRENCY') return 188;
+  return c.type === 'CHECKBOX' ? 112 : c.type === 'LONG_TEXT' ? 208 : 148;
+}
+
+function customClass(c: ColumnDefinition) {
+  if (c.type === 'CURRENCY' || c.type === 'NUMBER') return 'ledger-number-cell';
+  if (c.type === 'CHECKBOX') return 'ledger-check-cell';
+  return 'ledger-text-cell';
+}
+
+type DeleteMotion = {
+  id: string;
+  height: number;
+  positions: Map<HTMLTableRowElement, number>;
+};
 
 export const LedgerTable = memo(function LedgerTable({
-  rows,
-  customColumns,
-  readOnly,
-  onEdit,
-  onDelete,
-  onOpenNote,
-  onOpenCustomer,
-  onAddRow,
+  rows, targetRowId, customColumns, readOnly, onEdit, onDelete, onOpenNote, onOpenCustomer, onAddRow,
 }: LedgerTableProps) {
-  const scrollerRef = useRef<HTMLDivElement>(null);
-  const [scrolledX, setScrolledX] = useState(false);
+  const scroller = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLTableSectionElement>(null);
+  const removal = useRef<DeleteMotion | null>(null);
+  const pendingFocus = useRef<{ source: HTMLElement; row: number; col: number } | null>(null);
+  const columns = useMemo(() => customColumns.filter((c) => c.isActive), [customColumns]);
+  const customSpace = columns.reduce((sum, c) => sum + customWidth(c), 0);
 
-  /**
-   * Keyboard grid. Enter moves down the same column (fast vertical entry of
-   * one field across rows); Tab keeps native left-to-right order. On the
-   * last row, Enter adds a new row and focuses it (16 s7 / 06 s4).
-   */
-  const focusCell = useCallback((row: number, col: number) => {
-    const el = scrollerRef.current?.querySelector<HTMLElement>(`[data-cell="${row}-${col}"]`);
-    if (el) {
-      el.focus();
-      if (el instanceof HTMLInputElement) el.select();
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      return true;
+  // A recent-entry link should land on the row, without opening its picker
+  // or taking focus back from an editor when the live query updates.
+  const targetIndex = targetRowId ? rows.findIndex((row) => row.id === targetRowId) : -1;
+  const visited = useRef<string | null>(null);
+  useEffect(() => {
+    if (!targetRowId) {
+      visited.current = null;
+      return;
     }
-    return false;
+    if (targetIndex < 0 || visited.current === targetRowId) return;
+    const frame = requestAnimationFrame(() => {
+      const target = body.current?.rows[targetIndex];
+      if (!target) return;
+      visited.current = targetRowId;
+      if (document.activeElement?.matches('body, main')) {
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [targetIndex, targetRowId]);
+
+  const focusCell = useCallback((row: number, col: number) => {
+    const input = body.current?.querySelector<HTMLInputElement>('[data-cell="' + row + '-' + col + '"]');
+    if (!input || input.disabled) return;
+    input.focus({ preventScroll: true });
+    input.select();
   }, []);
 
-  const onKeyGrid = useCallback(
-    (e: KeyboardEvent<HTMLElement>, { row, col }: CellCoords) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        if (!focusCell(row + 1, col)) {
-          onAddRow();
-          // Wait for the new row to render before focusing it.
-          window.setTimeout(() => focusCell(row + 1, col), 60);
-        }
-        return;
-      }
-      if (e.key === 'Enter' && e.shiftKey) {
-        e.preventDefault();
-        focusCell(row - 1, col);
-        return;
-      }
-      if (e.key === 'ArrowDown' && !e.altKey) {
-        e.preventDefault();
-        focusCell(row + 1, col);
-        return;
-      }
-      if (e.key === 'ArrowUp' && !e.altKey) {
-        e.preventDefault();
-        focusCell(row - 1, col);
-      }
-    },
-    [focusCell, onAddRow],
-  );
+  // Dexie may render the edited row first and the new row a little later.
+  // Wait for that actual row, and never reclaim focus after the user moves on.
+  useLayoutEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    if (target.source !== document.activeElement || readOnly) {
+      pendingFocus.current = null;
+    } else if (rows[target.row]) {
+      pendingFocus.current = null;
+      focusCell(target.row, target.col);
+    }
+  }, [rows, readOnly, focusCell]);
 
-  const columns = useMemo(() => customColumns.filter((c) => c.isActive), [customColumns]);
+  const onKeyGrid = useCallback((e: KeyboardEvent<HTMLElement>, { row, col }: CellCoords) => {
+    if (e.altKey || e.metaKey || e.ctrlKey || readOnly) return;
+    if (e.key !== 'Enter' && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    const up = e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey);
+    const next = row + (up ? -1 : 1);
+    if (next === rows.length && e.key === 'Enter' && !e.repeat) {
+      pendingFocus.current = { source: e.currentTarget, row: next, col };
+      onAddRow();
+    } else {
+      focusCell(next, col);
+    }
+  }, [rows.length, readOnly, focusCell, onAddRow]);
 
-  // Column index map for the keyboard grid (only focusable editors count).
-  const colIndex = { name: 0, inr: 1, usdt: 2, rub: 3, extras: 4 };
-  const customColStart = 5;
+  // Capture positions only on deletion. Commit immediately and animate the
+  // remaining rows into place without deferring the write or cloning inputs.
+  const remove = useCallback((id: string) => {
+    if (body.current && scroller.current && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const positions = new Map<HTMLTableRowElement, number>();
+      for (const tr of Array.from(body.current.rows)) positions.set(tr, tr.offsetTop);
+      removal.current = { id, positions, height: scroller.current.offsetHeight };
+    }
+    onDelete(id);
+  }, [onDelete]);
+
+  useLayoutEffect(() => {
+    const prior = removal.current;
+    if (!prior || !scroller.current || rows.some((row) => row.id === prior.id)) return;
+    removal.current = null;
+    const motion = { duration: 190, easing: 'cubic-bezier(.2,.75,.25,1)' };
+    for (const [tr, top] of prior.positions) {
+      if (!tr.isConnected) continue;
+      const delta = top - tr.offsetTop;
+      if (delta) tr.animate?.([{ transform: 'translateY(' + delta + 'px)' }, { transform: 'none' }], motion);
+    }
+    const height = scroller.current.offsetHeight;
+    if (height < prior.height) {
+      scroller.current.animate?.([{ height: prior.height + 'px' }, { height: height + 'px' }], motion);
+    }
+  }, [rows]);
 
   return (
-    <div className="card overflow-hidden">
+    <div className="card ledger-grid-card">
       <div
-        ref={scrollerRef}
-        onScroll={(e) => setScrolledX(e.currentTarget.scrollLeft > 2)}
-        className="overflow-x-auto overflow-y-visible overscroll-x-contain"
-        style={{ WebkitOverflowScrolling: 'touch' }}
+        ref={scroller}
+        className="ledger-grid-scroll"
+        onScroll={(e) => e.currentTarget.toggleAttribute('data-scrolled', e.currentTarget.scrollLeft > 1)}
+        onFocusCapture={(e) => {
+          const target = e.target;
+          requestAnimationFrame(() => {
+            if (target === document.activeElement) {
+              target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }
+          });
+        }}
       >
-        <table className="w-full border-collapse" style={{ minWidth: 880 }}>
+        <table
+          className="ledger-grid"
+          aria-label="Daily transactions"
+          style={{ '--ledger-custom-width': customSpace + 'px' } as CSSProperties}
+        >
           <colgroup>
-            <col style={{ width: W_SR }} />
-            <col style={{ width: W_NAME }} />
-            <col style={{ width: 120 }} />
-            <col style={{ width: 86 }} />
-            <col style={{ width: 120 }} />
-            <col style={{ width: 120 }} />
-            <col style={{ width: 110 }} />
-            <col style={{ width: 92 }} />
-            {columns.map((c) => (
-              <col key={c.id} style={{ width: 120 }} />
-            ))}
-            <col style={{ width: 92 }} />
+            <col className="ledger-sr-width" />
+            <col className="ledger-customer-width" />
+            <col />
+            <col className="ledger-received-width" />
+            <col />
+            <col />
+            <col />
+            <col className="ledger-order-width" />
+            {columns.map((c) => <col key={c.id} style={{ width: customWidth(c) }} />)}
+            <col className="ledger-actions-width" />
           </colgroup>
-
           <thead>
-            <tr className="sticky top-0 z-30">
-              <Th className={cn('sticky left-0 z-40 text-center', scrolledX && 'shadow-pin')} style={{ width: W_SR }}>
-                Sr
-              </Th>
-              <Th
-                className={cn('sticky z-40 text-left', scrolledX && 'shadow-pin')}
-                style={{ left: W_SR, width: W_NAME }}
-              >
-                Customer Name
-              </Th>
-              <Th className="text-right">INR</Th>
-              <Th className="text-center">Received</Th>
-              <Th className="text-right">USDT</Th>
-              <Th className="text-right">Final RUB</Th>
-              <Th className="text-right">Extras</Th>
-              <Th className="text-center">Order Done</Th>
+            <tr>
+              <th scope="col" className="ledger-sr-cell">Sr</th>
+              <th scope="col" className="ledger-customer-cell">Customer Name</th>
+              <th scope="col" className="ledger-number-cell">INR</th>
+              <th scope="col" className="ledger-check-cell">Received</th>
+              <th scope="col" className="ledger-number-cell">USDT</th>
+              <th scope="col" className="ledger-number-cell">Final RUB</th>
+              <th scope="col" className="ledger-number-cell">Extras</th>
+              <th scope="col" className="ledger-check-cell">Order Done</th>
               {columns.map((c) => (
-                <Th
-                  key={c.id}
-                  className={
-                    c.type === 'NUMBER' || c.type === 'CURRENCY'
-                      ? 'text-right'
-                      : c.type === 'CHECKBOX'
-                        ? 'text-center'
-                        : 'text-left'
-                  }
-                >
-                  {c.label}
-                </Th>
+                <th key={c.id} scope="col" className={customClass(c)} title={c.label}>
+                  <span className="ledger-custom-label">{c.label}</span>
+                </th>
               ))}
-              <Th className="text-center">Note</Th>
+              <th scope="col" className="ledger-action-cell">Note</th>
             </tr>
           </thead>
-
-          <tbody>
+          <tbody ref={body}>
             {rows.map((row, i) => (
               <LedgerRow
                 key={row.id}
@@ -178,11 +211,8 @@ export const LedgerTable = memo(function LedgerTable({
                 index={i}
                 columns={columns}
                 readOnly={readOnly}
-                scrolledX={scrolledX}
-                colIndex={colIndex}
-                customColStart={customColStart}
                 onEdit={onEdit}
-                onDelete={onDelete}
+                onDelete={remove}
                 onOpenNote={onOpenNote}
                 onOpenCustomer={onOpenCustomer}
                 onKeyGrid={onKeyGrid}
@@ -191,272 +221,186 @@ export const LedgerTable = memo(function LedgerTable({
           </tbody>
         </table>
       </div>
-
-      <style>{`
-        .shadow-pin::after {
-          content: '';
-          position: absolute;
-          top: 0; right: 0; bottom: 0;
-          width: 10px;
-          transform: translateX(100%);
-          pointer-events: none;
-          background: linear-gradient(to right, rgba(0,0,0,0.13), transparent);
-        }
-      `}</style>
     </div>
   );
 });
 
-function Th({
-  children,
-  className,
-  style,
-}: {
-  children: React.ReactNode;
-  className?: string;
-  style?: React.CSSProperties;
-}) {
-  return (
-    <th
-      scope="col"
-      style={style}
-      className={cn(
-        'relative bg-[var(--surface-2)] border-b border-[var(--border)]',
-        'px-2.5 py-3 text-[11px] font-bold uppercase tracking-[0.07em]',
-        'text-[var(--text-3)] whitespace-nowrap select-none',
-        className,
-      )}
-    >
-      {children}
-    </th>
-  );
-}
-
-interface LedgerRowProps {
+interface LedgerRowProps extends Omit<LedgerTableProps, 'rows' | 'targetRowId' | 'customColumns' | 'onAddRow'> {
   row: LocalTransaction;
   index: number;
   columns: ColumnDefinition[];
-  readOnly?: boolean;
-  scrolledX: boolean;
-  colIndex: Record<string, number>;
-  customColStart: number;
-  onEdit: (id: string, patch: Record<string, unknown>) => void;
-  onDelete: (id: string) => void;
-  onOpenNote: (row: LocalTransaction, anchor: HTMLElement) => void;
-  onOpenCustomer: (row: LocalTransaction, anchor: HTMLElement) => void;
   onKeyGrid: (e: KeyboardEvent<HTMLElement>, coords: CellCoords) => void;
 }
 
 const LedgerRow = memo(function LedgerRow({
-  row,
-  index,
-  columns,
-  readOnly,
-  scrolledX,
-  colIndex,
-  customColStart,
-  onEdit,
-  onDelete,
-  onOpenNote,
-  onOpenCustomer,
-  onKeyGrid,
+  row, index, columns, readOnly, onEdit, onDelete, onOpenNote, onOpenCustomer, onKeyGrid,
 }: LedgerRowProps) {
   const noteRef = useRef<HTMLButtonElement>(null);
-  const nameCellRef = useRef<HTMLDivElement>(null);
+  const descriptionId = useId();
+  const { toast } = useToast();
+  const [attempted, setAttempted] = useState(false);
+  const missing = attempted ? missingCompletionFields(row) : [];
+  const ref = ' for row ' + row.srNumber;
+  const common = { disabled: readOnly, onKeyGrid };
 
-  const onEditCustom = useCallback(
-    (r: LocalTransaction, key: string, value: string | null) => {
-      onEdit(r.id, { customValues: { ...(r.customValues ?? {}), [key]: value } });
-    },
-    [onEdit],
-  );
+  useLayoutEffect(() => {
+    if (attempted && missing.length === 0) setAttempted(false);
+  }, [attempted, missing.length]);
 
-  const stripeBg =
-    row.status === 'COMPLETED'
-      ? 'var(--success-soft)'
-      : row.status === 'READY'
-        ? 'var(--warning-soft)'
-        : 'transparent';
+  function toggleDone(done: boolean) {
+    // Reuse the shared rule only for feedback. The repository remains the
+    // authority for orderDone and status, including changes queued on blur.
+    if (done) {
+      const required = missingCompletionFields(row);
+      if (required.length) {
+        const fields = required.map((key) => amounts.find((a) => a.field === key)?.label ?? 'Customer Name');
+        setAttempted(true);
+        toast({ title: 'Complete row ' + row.srNumber + ' first', description: 'Enter ' + fields.join(', ') + '.', tone: 'warning' });
+      }
+    }
+    onEdit(row.id, { orderDone: done });
+  }
 
-  // Completed rows get a whisper of the success tint; nothing loud.
-  const rowBg =
-    row.status === 'COMPLETED'
-      ? `color-mix(in srgb, ${stripeBg} 38%, var(--surface-1))`
-      : index % 2 === 1
-        ? 'var(--table-stripe)'
-        : 'var(--surface-1)';
+  function amountCell({ field, label }: (typeof amounts)[number], col: number) {
+    return (
+      <td key={field} className="ledger-number-cell">
+        <span className="ledger-cell-label" aria-hidden>{label}</span>
+        <MoneyCell
+          {...common}
+          label={label + ref}
+          invalid={missing.includes(field)}
+          value={row[field]}
+          onCommit={(value) => onEdit(row.id, { [field]: value })}
+          coords={{ row: index, col }}
+        />
+      </td>
+    );
+  }
+
+  function editCustom(key: string, value: string | null) {
+    onEdit(row.id, { customValues: { ...row.customValues, [key]: value } });
+  }
 
   return (
-    <tr
-      className="ledger-row group border-b border-[var(--border)] last:border-b-0"
-      style={{ '--row-bg': rowBg } as React.CSSProperties}
-      data-status={row.status}
-    >
-      {/* Pinned: Sr Number */}
-      <td
-        className={cn('sticky left-0 z-20 text-center align-middle px-1 py-1.5', scrolledX && 'shadow-pin')}
-      >
-        <StatusStripe status={row.status} />
-        <div className="flex items-center justify-center gap-1.5 px-1">
-          <span className="num text-[12.5px] font-semibold text-[var(--text-3)] tabular-nums">{row.srNumber}</span>
+    <tr className="ledger-row" data-status={row.status} tabIndex={-1}
+      aria-label={'Row ' + row.srNumber} aria-describedby={descriptionId}>
+      <td className="ledger-sr-cell">
+        <div className="ledger-serial" title={statusLabel(row.status)}>
+          <span className="num">{row.srNumber}</span>
           <RowSyncIndicator syncStatus={row.syncStatus} error={row.lastSyncError} />
         </div>
       </td>
-
-      {/* Pinned: Customer Name */}
-      <td
-        ref={nameCellRef as never}
-        className={cn('sticky z-20 align-middle px-1.5 py-1.5', scrolledX && 'shadow-pin')}
-        style={{ left: W_SR }}
-      >
-        <div className="relative flex items-center w-full">
+      <td className="ledger-customer-cell">
+        <div className="ledger-customer">
+          {row.customerNameSnapshot ? (
+            <AvatarChip size="sm" name={row.customerNameSnapshot} />
+          ) : (
+            <span className="ledger-empty-avatar" aria-hidden><UserRound size={15} /></span>
+          )}
           <TextCell
+            {...common}
             value={row.customerNameSnapshot}
-            onCommit={(v) => onEdit(row.id, { customerNameSnapshot: v })}
-            coords={{ row: index, col: colIndex.name }}
-            disabled={readOnly}
-            onKeyGrid={onKeyGrid}
-            placeholder="Customer Name"
+            label={'Customer name' + ref}
+            invalid={missing.includes('customerNameSnapshot')}
+            onCommit={(name) => onEdit(row.id, { customerNameSnapshot: name })}
+            coords={{ row: index, col: 0 }}
+            placeholder="Customer name"
             maxLength={120}
-            onFocusCapture={() => {
-              if (nameCellRef.current) onOpenCustomer(row, nameCellRef.current);
-            }}
+            onOpenPicker={(input) => onOpenCustomer(row, input)}
           />
           {row.customerId && (
-            <span
-              title="Linked customer"
-              aria-label="Linked customer"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 h-2 w-2 rounded-full pointer-events-none"
-              style={{ background: 'var(--accent)' }}
-            />
+            <span className="ledger-linked" role="img" title="Linked customer" aria-label="Linked customer">
+              <Link2 size={12} aria-hidden />
+            </span>
           )}
         </div>
       </td>
-
-      <td className="align-middle px-1.5 py-1.5">
-        <MoneyCell
-          value={row.inrAmount}
-          onCommit={(v) => onEdit(row.id, { inrAmount: v })}
-          coords={{ row: index, col: colIndex.inr }}
-          disabled={readOnly}
-          onKeyGrid={onKeyGrid}
-        />
-      </td>
-
-      <td className="align-middle text-center px-1 py-1.5">
-        <div className="grid place-items-center">
+      {amountCell(amounts[0], 1)}
+      <td className="ledger-check-cell ledger-received-cell">
+        <label className="ledger-received">
           <Checkbox
             checked={row.inrReceived}
             onChange={(v) => onEdit(row.id, { inrReceived: v })}
             disabled={readOnly}
-            label={`INR received for row ${row.srNumber}`}
+            label={'INR received' + ref}
           />
-        </div>
+          <span className="ledger-cell-label" aria-hidden>Received</span>
+        </label>
       </td>
-
-      <td className="align-middle px-1.5 py-1.5">
-        <MoneyCell
-          value={row.usdtAmount}
-          onCommit={(v) => onEdit(row.id, { usdtAmount: v })}
-          coords={{ row: index, col: colIndex.usdt }}
-          disabled={readOnly}
-          onKeyGrid={onKeyGrid}
-        />
-      </td>
-
-      <td className="align-middle px-1.5 py-1.5">
-        <MoneyCell
-          value={row.finalRubAmount}
-          onCommit={(v) => onEdit(row.id, { finalRubAmount: v })}
-          coords={{ row: index, col: colIndex.rub }}
-          disabled={readOnly}
-          onKeyGrid={onKeyGrid}
-        />
-      </td>
-
-      <td className="align-middle px-1.5 py-1.5">
-        <MoneyCell
-          value={row.extrasAmount}
-          onCommit={(v) => onEdit(row.id, { extrasAmount: v })}
-          coords={{ row: index, col: colIndex.extras }}
-          disabled={readOnly}
-          onKeyGrid={onKeyGrid}
-        />
-      </td>
-
-      <td className="align-middle text-center px-1 py-1.5">
-        <div className="grid place-items-center">
+      {amountCell(amounts[1], 2)}
+      {amountCell(amounts[2], 3)}
+      {amountCell(amounts[3], 4)}
+      <td className="ledger-check-cell ledger-order-cell">
+        <label className="ledger-order" data-done={row.orderDone}>
           <Checkbox
             tone="success"
             checked={row.orderDone}
-            onChange={(v) => onEdit(row.id, { orderDone: v })}
+            onChange={toggleDone}
             disabled={readOnly}
-            label={`Order done for row ${row.srNumber}`}
+            label={'Order done' + ref}
+            className="ledger-order-check"
           />
-        </div>
+          <span aria-hidden>{row.orderDone ? 'Done' : 'Pending'}</span>
+        </label>
       </td>
-
-      {columns.map((c, ci) => (
-        <td key={c.id} className="align-middle px-1.5 py-1.5">
-          {/* custom_values are stored as TEXT in D1 (03 s9), so every
-              editor serialises back to a string or null. */}
-          {c.type === 'CHECKBOX' ? (
-            <div className="grid place-items-center">
+      {columns.map((c, i) => {
+        // Custom values are serialized as strings or null, including numbers.
+        const value = row.customValues?.[c.key] ?? null;
+        const label = c.label + ref;
+        const coords = { row: index, col: 5 + i };
+        return (
+          <td key={c.id} className={'ledger-custom-cell ' + customClass(c)}>
+            <span className="ledger-cell-label" aria-hidden>{c.label}</span>
+            {c.type === 'CHECKBOX' ? (
               <Checkbox
-                checked={row.customValues?.[c.key] === '1'}
-                onChange={(v) => onEditCustom(row, c.key, v ? '1' : null)}
+                checked={value === '1'}
+                onChange={(checked) => editCustom(c.key, checked ? '1' : null)}
                 disabled={readOnly}
-                label={c.label}
+                label={label}
               />
-            </div>
-          ) : c.type === 'NUMBER' || c.type === 'CURRENCY' ? (
-            <MoneyCell
-              value={toNumber(row.customValues?.[c.key])}
-              onCommit={(v) => onEditCustom(row, c.key, v === null ? null : String(v))}
-              coords={{ row: index, col: customColStart + ci }}
-              disabled={readOnly}
-              onKeyGrid={onKeyGrid}
-            />
-          ) : (
-            <TextCell
-              value={row.customValues?.[c.key] ?? null}
-              onCommit={(v) => onEditCustom(row, c.key, v)}
-              coords={{ row: index, col: customColStart + ci }}
-              disabled={readOnly}
-              onKeyGrid={onKeyGrid}
-              maxLength={c.type === 'LONG_TEXT' ? 500 : 200}
-            />
-          )}
-        </td>
-      ))}
-
-      {/* Note + delete. Always visible on touch (18 s4.1). */}
-      <td className="align-middle px-1.5 py-1.5">
-        <div className="flex items-center justify-center gap-1">
+            ) : c.type === 'NUMBER' || c.type === 'CURRENCY' ? (
+              <MoneyCell
+                {...common}
+                value={toNumber(value)}
+                onCommit={(v) => editCustom(c.key, v === null ? null : String(v))}
+                coords={coords}
+                label={label}
+              />
+            ) : (
+              <TextCell
+                {...common}
+                value={value}
+                onCommit={(v) => editCustom(c.key, v)}
+                coords={coords}
+                maxLength={c.type === 'LONG_TEXT' ? 500 : 200}
+                label={label}
+              />
+            )}
+          </td>
+        );
+      })}
+      <td className="ledger-action-cell">
+        <span className="sr-only" id={descriptionId}>
+          {row.customerNameSnapshot || 'Row ' + row.srNumber} · {rowStatusText(row)}
+        </span>
+        <div className="ledger-row-actions">
           <NoteButton
             buttonRef={noteRef}
-            hasNote={Boolean(row.note && row.note.trim())}
-            hasAttachments={Boolean(row.attachments && row.attachments.length > 0)}
+            describedBy={descriptionId}
+            hasNote={Boolean(row.note?.trim())}
+            hasAttachments={Boolean(row.attachments?.length)}
             onClick={() => noteRef.current && onOpenNote(row, noteRef.current)}
           />
           {!readOnly && (
             <button
               type="button"
               onClick={() => onDelete(row.id)}
-              aria-label={`Delete row ${row.srNumber}`}
+              aria-label={'Delete row ' + row.srNumber}
+              aria-describedby={descriptionId}
               title="Delete row"
-              className={cn(
-                'inline-grid place-items-center h-9 w-9 rounded-md shrink-0 border border-transparent',
-                'text-[var(--text-3)] transition-all duration-150',
-                'hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] hover:border-[var(--danger)]',
-                // Visible by default on touch; softened until hover on
-                // pointer devices so the table stays calm.
-                'md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100',
-              )}
+              className="ledger-row-action ledger-delete"
             >
-              <svg viewBox="0 0 24 24" className="h-[16px] w-[16px]" fill="none" stroke="currentColor" strokeWidth="1.8">
-                <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4.5A.5.5 0 019.5 4h5a.5.5 0 01.5.5V7" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
+              <Trash2 size={16} aria-hidden />
             </button>
           )}
         </div>
@@ -465,10 +409,9 @@ const LedgerRow = memo(function LedgerRow({
   );
 });
 
-/** Screen-reader friendly status summary used by the row detail sheet. */
 export function rowStatusText(row: LocalTransaction): string {
   const parts = [statusLabel(row.status)];
-  if (row.inrAmount !== null) parts.push(`INR ${formatMoney(row.inrAmount, 'INR')}`);
-  if (row.usdtAmount !== null) parts.push(`USDT ${formatMoney(row.usdtAmount, 'USDT')}`);
+  if (row.inrAmount !== null) parts.push('INR ' + formatMoney(row.inrAmount, 'INR'));
+  if (row.usdtAmount !== null) parts.push('USDT ' + formatMoney(row.usdtAmount, 'USDT'));
   return parts.join(' · ');
 }

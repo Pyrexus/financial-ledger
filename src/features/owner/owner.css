@@ -1,0 +1,198 @@
+/* Keep owner lists aligned to their available card width, including in split views. */
+.owner-list {
+  container: owner-list / inline-size;
+}
+
+.owner-row {
+  display: grid;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 22px;
+  font-size: 13px;
+}
+
+.owner-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.owner-head {
+  padding-block: 11px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.owner-head > :last-child,
+.owner-outcome {
+  justify-self: end;
+}
+
+.owner-users .owner-row {
+  grid-template-columns: minmax(0, 1fr) 100px 140px 92px 360px;
+}
+
+.owner-user-history {
+  display: contents;
+}
+
+.owner-joined {
+  display: none;
+}
+
+.owner-user-activity {
+  display: grid;
+  gap: 3px;
+}
+
+.owner-actions {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 6px;
+}
+
+.owner-users li {
+  transition: background-color 160ms var(--ease-out, ease-out);
+}
+
+.owner-users li:focus-within {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+.owner-audit .owner-row {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) 174px 102px;
+}
+
+.owner-backups .owner-row {
+  grid-template-columns: minmax(0, 1fr) 104px 174px 102px;
+}
+
+@container owner-list (max-width: 985px) {
+  .owner-users .owner-head {
+    display: none;
+  }
+
+  .owner-users .owner-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 16px;
+  }
+
+  .owner-user-history {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    grid-column: 1 / -1;
+    color: var(--text-3);
+    font-size: 12px;
+  }
+
+  .owner-joined {
+    display: inline;
+  }
+
+  .owner-user-activity {
+    display: contents;
+  }
+
+  .owner-user-state {
+    grid-area: 1 / 2;
+  }
+
+  .owner-actions {
+    grid-column: 1 / -1;
+    justify-content: start;
+    flex-wrap: wrap;
+  }
+}
+
+@container owner-list (min-width: 690px) and (max-width: 985px) {
+  .owner-users .owner-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .owner-user-history {
+    grid-column: 1 / 3;
+  }
+
+  .owner-actions {
+    grid-area: 1 / 3 / 3 / 4;
+  }
+}
+
+@container owner-list (max-width: 765px) {
+  .owner-audit .owner-head,
+  .owner-backups .owner-head {
+    display: none;
+  }
+
+  .owner-audit .owner-row,
+  .owner-backups .owner-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 7px 12px;
+    padding: 16px;
+  }
+
+  .owner-outcome {
+    grid-area: 1 / 2;
+    align-self: start;
+  }
+
+  .owner-audit .owner-context,
+  .owner-audit time {
+    grid-column: 1 / -1;
+  }
+
+  .owner-backups .owner-file-size {
+    grid-area: 2 / 2;
+    justify-self: end;
+  }
+}
+
+@container owner-list (max-width: 410px) {
+  .owner-actions {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr 42px;
+  }
+
+  .owner-actions button {
+    min-height: 42px;
+    padding-inline: 5px;
+    white-space: normal;
+    font-size: 12px;
+  }
+
+  .owner-actions .owner-action-detail {
+    display: none;
+  }
+}
+
+.owner-stat {
+  border-left: 1px solid var(--border);
+  padding-left: clamp(12px, 1.6vw, 24px);
+}
+
+@media (max-width: 639px) {
+  .owner-stat:nth-child(odd) { padding-left: 0; border: 0; }
+}
+@media (min-width: 640px) and (max-width: 1279px) {
+  .owner-stat:nth-child(3n + 1) { padding-left: 0; border: 0; }
+}
+@media (min-width: 1280px) {
+  .owner-stat:first-child { padding-left: 0; border: 0; }
+}
+
+.owner-custom-columns {
+  container: owner-columns / inline-size;
+}
+
+@container owner-columns (max-width: 495px) {
+  .owner-custom-columns li { flex-wrap: wrap; }
+  .owner-column-actions {
+    flex-basis: 100%;
+    padding-left: 20px;
+    flex-wrap: wrap;
+  }
+}

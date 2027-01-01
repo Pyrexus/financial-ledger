@@ -12,6 +12,7 @@
  *    (11 s7.5)
  */
 import { useState } from 'react';
+import { Archive, ArchiveRestore, Columns3, LockKeyhole, PencilLine, Plus } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -23,15 +24,26 @@ import {
   Badge,
   Button,
   Card,
+  EmptyState,
   FieldError,
   Hint,
   Input,
   Label,
   SectionTitle,
-  Skeleton,
 } from '../../components/ui/primitives';
 import { ConfirmDialog, Modal, useToast } from '../../components/ui/overlays';
 import { ApiError, apiDelete, apiGet, apiPatch, apiPost } from '../../lib/api';
+import { LoadingRows, OwnerSelect, QueryNotice } from './OwnerUI';
+
+const TYPE_LABEL: Record<ColumnDefinition['type'], string> = {
+  TEXT: 'Text',
+  NUMBER: 'Number',
+  CURRENCY: 'Currency',
+  CHECKBOX: 'Checkbox',
+  DATE: 'Date',
+  LONG_TEXT: 'Long text',
+  SELECT: 'Select',
+};
 
 interface ColumnsResponse {
   items: Array<ColumnDefinition & { valueCount?: number }>;
@@ -45,7 +57,7 @@ export function OwnerColumns() {
   const [renameValue, setRenameValue] = useState('');
   const [archiveTarget, setArchiveTarget] = useState<ColumnDefinition | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const columns = useQuery({
     queryKey: ['owner', 'columns'],
     queryFn: () => apiGet<ColumnsResponse>('/api/owner/columns'),
   });
@@ -96,105 +108,118 @@ export function OwnerColumns() {
       }),
   });
 
+  const { data, isLoading } = columns;
   const items = data?.items ?? [];
   const system = items.filter((c) => c.isSystem).sort((a, b) => a.position - b.position);
   const custom = items.filter((c) => !c.isSystem).sort((a, b) => a.position - b.position);
 
   return (
     <Page
-      title="Ledger columns"
-      subtitle="Applies to the ledger table for every user"
+      title="Ledger Columns"
+      subtitle="These settings apply to every user’s ledger."
       actions={
-        <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
+        <Button variant="primary" onClick={() => setAddOpen(true)}>
+          <Plus aria-hidden size={17} />
           Add column
         </Button>
       }
     >
-      <Card className="mb-3">
-        <SectionTitle
-          title="Standard columns"
-          subtitle="Protected — these cannot be archived, retyped or reordered"
-        />
-        {isLoading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 5 }).map((_, i) => (
-              <Skeleton key={i} className="h-9" />
-            ))}
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--border)] -mx-1">
-            {system.map((c) => (
-              <div key={c.id} className="flex items-center gap-3 px-1 py-2.5">
-                <span className="num text-[11.5px] text-[var(--text-3)] w-5 shrink-0">{c.position}</span>
-                <svg viewBox="0 0 24 24" className="h-3.5 w-3.5 text-[var(--text-3)] shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8">
-                  <rect x="5" y="11" width="14" height="9" rx="2" />
-                  <path d="M8 11V8a4 4 0 018 0v3" />
-                </svg>
-                <span className="text-[13px] text-[var(--text-1)] flex-1 truncate">{c.label}</span>
-                <Badge tone="neutral">{c.type}</Badge>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
+      <QueryNotice query={columns} resource="ledger columns" />
+      {(isLoading || data) && (
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] lg:gap-5">
+          <Card>
+            <SectionTitle
+              title="Standard Columns"
+              action={<Badge tone="neutral"><LockKeyhole aria-hidden size={13} />Protected</Badge>}
+            />
+            <p className="mb-3 text-[13px] text-[var(--text-3)]">
+              The order and type are fixed. These columns cannot be archived.
+            </p>
+            {isLoading ? (
+              <LoadingRows count={5} />
+            ) : (
+              <ol aria-label="Standard columns" className="-mb-2 divide-y divide-[var(--border)]">
+                {system.map((c) => (
+                  <li key={c.id} className="flex items-center gap-3 py-3">
+                    <span className="num w-5 shrink-0 text-[12px] text-[var(--text-3)]">{c.position}</span>
+                    <span className="min-w-0 flex-1 text-[13px] font-medium [overflow-wrap:anywhere]">{c.label}</span>
+                    <Badge tone="neutral">{TYPE_LABEL[c.type] ?? c.type}</Badge>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </Card>
 
-      <Card>
-        <SectionTitle
-          title="Custom columns"
-          subtitle="Appear to the right of the standard set, in position order"
-        />
-        {isLoading ? (
-          <Skeleton className="h-9" />
-        ) : custom.length === 0 ? (
-          <p className="text-[13px] text-[var(--text-3)] py-6 text-center">
-            No custom columns. The ledger shows the 9 standard columns only.
-          </p>
-        ) : (
-          <div className="divide-y divide-[var(--border)] -mx-1">
-            {custom.map((c) => (
-              <div key={c.id} className="flex flex-wrap items-center gap-3 px-1 py-3">
-                <span className="num text-[11.5px] text-[var(--text-3)] w-5 shrink-0">{c.position}</span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[13px] text-[var(--text-1)] truncate">{c.label}</span>
-                    <Badge tone="neutral">{c.type}</Badge>
-                    {c.isRequired && <Badge tone="warning">Required</Badge>}
-                    {!c.isActive && <Badge tone="danger">Archived</Badge>}
-                  </div>
-                  <p className="text-[11.5px] text-[var(--text-3)] mt-0.5 font-mono">{c.key}</p>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setRenameTarget(c);
-                      setRenameValue(c.label);
-                    }}
-                  >
-                    Rename
-                  </Button>
-                  {c.isActive ? (
-                    <Button size="sm" variant="ghost" onClick={() => setArchiveTarget(c)}>
-                      Archive
-                    </Button>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={patch.isPending && patch.variables?.id === c.id}
-                      onClick={() => patch.mutate({ id: c.id, body: { isActive: true } })}
+          <Card>
+            <SectionTitle
+              title="Custom Columns"
+              subtitle="These follow the standard columns in the order shown."
+            />
+            {isLoading ? (
+              <LoadingRows count={2} />
+            ) : custom.length === 0 ? (
+              <EmptyState
+                icon={<Columns3 size={22} aria-hidden />}
+                title="No custom columns"
+                description="The ledger shows only the nine standard columns."
+                className="rounded-[16px] bg-[var(--surface-2)] px-4 py-10"
+              />
+            ) : (
+              <ol aria-label="Custom columns" className="owner-custom-columns -mb-2 divide-y divide-[var(--border)]">
+                {custom.map((c) => (
+                  <li key={c.id} className="flex items-center gap-3 py-4">
+                    <span className="num w-5 shrink-0 text-[12px] text-[var(--text-3)]">{c.position}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[13px] font-semibold [overflow-wrap:anywhere]">{c.label}</span>
+                        <Badge tone="neutral">{TYPE_LABEL[c.type] ?? c.type}</Badge>
+                        {c.isRequired && <Badge tone="warning">Required</Badge>}
+                        {!c.isActive && <Badge tone="danger">Archived</Badge>}
+                      </div>
+                      <p className="mt-1 font-mono text-[12px] text-[var(--text-3)] [overflow-wrap:anywhere]">
+                        {c.key}
+                      </p>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label={`Actions for ${c.label}`}
+                      className="owner-column-actions flex items-center gap-1"
                     >
-                      Restore
-                    </Button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setRenameTarget(c);
+                          setRenameValue(c.label);
+                        }}
+                      >
+                        <PencilLine size={14} aria-hidden />
+                        Rename
+                      </Button>
+                      {c.isActive ? (
+                        <Button size="sm" variant="ghost" onClick={() => setArchiveTarget(c)}>
+                          <Archive size={14} aria-hidden />
+                          Archive
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          loading={patch.isPending && patch.variables?.id === c.id}
+                          onClick={() => patch.mutate({ id: c.id, body: { isActive: true } })}
+                        >
+                          <ArchiveRestore size={14} aria-hidden />
+                          Restore
+                        </Button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </Card>
+        </div>
+      )}
 
       <AddColumnModal
         open={addOpen}
@@ -207,8 +232,8 @@ export function OwnerColumns() {
       <Modal
         open={Boolean(renameTarget)}
         onClose={() => setRenameTarget(null)}
-        title="Rename column"
-        description="Changes the display label only. The storage key and existing values are untouched."
+        title="Rename Column"
+        description="The storage key and existing values stay the same."
         size="sm"
         footer={
           <>
@@ -238,8 +263,8 @@ export function OwnerColumns() {
         open={Boolean(archiveTarget)}
         onClose={() => setArchiveTarget(null)}
         onConfirm={() => archiveTarget && archive.mutate(archiveTarget.id)}
-        title={`Archive "${archiveTarget?.label}"?`}
-        description="It disappears from the ledger table for all users. Every historical value is preserved and the column can be restored later."
+        title={`Archive “${archiveTarget?.label}”?`}
+        description="This hides the column from every ledger. You can restore it later with its existing values."
         confirmLabel="Archive column"
         loading={archive.isPending}
       />
@@ -278,8 +303,8 @@ function AddColumnModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="Add a custom column"
-      description="New columns appear to the right of the 9 standard columns for every user."
+      title="Add a Custom Column"
+      description="This column will appear after the standard columns in every ledger."
       footer={
         <>
           <Button variant="ghost" onClick={onClose} data-close>Cancel</Button>
@@ -323,23 +348,15 @@ function AddColumnModal({
           <Label htmlFor="col-key" required>Storage key</Label>
           <Input id="col-key" className="font-mono text-[13px]" invalid={Boolean(errors.key)} {...register('key')} />
           <FieldError>{errors.key?.message}</FieldError>
-          <Hint>Permanent. Used to store values and cannot be changed later.</Hint>
+          <Hint>You cannot change the key after creating the column.</Hint>
         </div>
 
         <div>
           <Label htmlFor="col-type" required>Type</Label>
-          <select
-            id="col-type"
-            {...register('type')}
-            className="w-full h-11 px-3 rounded-md bg-[var(--surface-1)] text-[var(--text-1)] border border-[var(--border)] focus:outline-none focus:border-[var(--accent)] text-[14px]"
-          >
-            {COLUMN_TYPES.map((t) => (
-              <option key={t} value={t}>
-                {t.replace('_', ' ')}
-              </option>
-            ))}
-          </select>
-          <Hint>Values are always stored as text and cast for display.</Hint>
+          <OwnerSelect id="col-type" {...register('type')}>
+            {COLUMN_TYPES.map((t) => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}
+          </OwnerSelect>
+          <Hint>The type controls how values appear. They are stored as text.</Hint>
         </div>
 
         <label className="flex items-center gap-2.5 cursor-pointer select-none">
@@ -348,9 +365,10 @@ function AddColumnModal({
         </label>
 
         {label && (
-          <p className="text-[12px] text-[var(--text-3)] pt-1">
-            Preview: this appears as a new column labelled “{label}” in every user's ledger.
-          </p>
+          <div className="flex items-start gap-3 rounded-[14px] bg-[var(--accent-soft)] p-3 text-[13px] text-[var(--accent)]">
+            <Columns3 size={17} aria-hidden className="mt-0.5" />
+            <p className="min-w-0 [overflow-wrap:anywhere]">Column preview &nbsp; <strong>{label}</strong></p>
+          </div>
         )}
       </form>
     </Modal>

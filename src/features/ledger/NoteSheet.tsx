@@ -1,15 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Check, ImagePlus, LoaderCircle, Maximize2, Paperclip } from 'lucide-react';
 import { LIMITS } from '../../../shared/constants';
 import type { LocalTransaction, NoteAttachment } from '../../../shared/types';
 import { Button, Textarea } from '../../components/ui/primitives';
-import { Modal } from '../../components/ui/overlays';
-import { ImageLightbox } from '../../components/ui/ImageLightbox';
-import { MAX_ATTACHMENTS, processImageFile } from '../../lib/image-util';
+import { ConfirmDialog, Modal } from '../../components/ui/overlays';
+import { ImageLightbox, openImagePreview } from '../../components/ui/ImageLightbox';
+import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, processImageFile } from '../../lib/image-util';
+import './day-tools.css';
 
 export interface NoteSheetProps {
-  /** If provided, sets title and loads data from transaction row */
   row?: LocalTransaction | null;
-  /** Explicit open flag when not using row */
   open?: boolean;
   title?: string;
   description?: string;
@@ -18,433 +18,281 @@ export interface NoteSheetProps {
   initialAttachments?: NoteAttachment[];
   onClose: () => void;
   onSave: (note: string | null, attachments: NoteAttachment[]) => void;
-  /** Auto-save callback triggered as user edits or dismisses so changes are never lost */
   onAutoSave?: (note: string | null, attachments: NoteAttachment[]) => void;
 }
 
-export function NoteSheet({
-  row,
-  open: explicitOpen,
-  title: explicitTitle,
-  description: explicitDescription,
-  placeholder,
-  initialNote,
-  initialAttachments,
-  onClose,
-  onSave,
-  onAutoSave,
-}: NoteSheetProps) {
-  const isOpen = row !== undefined ? Boolean(row) : Boolean(explicitOpen);
+export function NoteSheet(props: NoteSheetProps) {
+  const isOpen = props.row !== undefined ? Boolean(props.row) : Boolean(props.open);
+  // A draft belongs to one editing session. Live ledger refreshes must not reset the cursor or draft.
+  return isOpen ? <NoteEditor key={props.row?.id ?? props.title} {...props} /> : null;
+}
 
-  const [draft, setDraft] = useState('');
-  const [attachments, setAttachments] = useState<NoteAttachment[]>([]);
+function NoteEditor({
+  row, title, description, placeholder, initialNote, initialAttachments, onClose, onSave, onAutoSave,
+}: NoteSheetProps) {
+  const [draft, setDraft] = useState({
+    text: (row ? row.note : initialNote) ?? '',
+    images: (row ? row.attachments : initialAttachments) ?? [],
+  });
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<NoteAttachment | null>(null);
   const [processing, setProcessing] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  const inputRef = useRef<HTMLInputElement>(null);
-  const debounceTimerRef = useRef<number | null>(null);
-  const lastSavedRef = useRef<{ note: string; attachments: NoteAttachment[] }>({ note: '', attachments: [] });
-  const isDirtyRef = useRef(false);
+  const id = useId();
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const debounce = useRef<number>();
+  const latest = useRef(draft);
+  const lastSaved = useRef(draft);
+  const closeAfterUpload = useRef(false);
 
-  useEffect(() => {
-    const initN = row ? (row.note ?? '') : (initialNote ?? '');
-    const initA = row ? (row.attachments ?? []) : (initialAttachments ?? []);
-    setDraft(initN);
-    setAttachments(initA);
-    lastSavedRef.current = { note: initN, attachments: initA };
-    isDirtyRef.current = false;
-    setSyncStatus('idle');
-    setUploadError(null);
-    setLightboxIndex(null);
-    setPendingDelete(null);
-  }, [row, initialNote, initialAttachments, isOpen]);
+  // Browser history can unmount a dialog during the debounce window.
+  // The callback must still belong to the original row or day.
+  const autoSave = useRef(onAutoSave);
+  useLayoutEffect(() => { autoSave.current = onAutoSave; });
+  useEffect(() => savePending, []);
 
-  // Clean up debounce timer on unmount
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    };
-  }, []);
-
-  const flushAutoSave = (textToSave = draft, attsToSave = attachments) => {
-    const trimmed = textToSave.trim() === '' ? null : textToSave.trim();
-    const lastNote = lastSavedRef.current.note.trim() === '' ? null : lastSavedRef.current.note.trim();
-    const noteChanged = trimmed !== lastNote;
-    const attsChanged = JSON.stringify(attsToSave) !== JSON.stringify(lastSavedRef.current.attachments);
-
-    if (noteChanged || attsChanged) {
-      setSyncStatus('saving');
-      onAutoSave?.(trimmed, attsToSave);
-      lastSavedRef.current = { note: textToSave, attachments: attsToSave };
-      isDirtyRef.current = false;
-      setTimeout(() => {
-        setSyncStatus('saved');
-      }, 350);
+  function savePending() {
+    window.clearTimeout(debounce.current);
+    if (!autoSave.current) return;
+    const { text, images } = latest.current;
+    if (text.trim() !== lastSaved.current.text.trim() || images !== lastSaved.current.images) {
+      autoSave.current(text.trim() || null, images);
+      lastSaved.current = latest.current;
     }
-  };
+  }
 
-  const handleDraftChange = (newText: string) => {
-    setDraft(newText);
-    isDirtyRef.current = true;
-    setSyncStatus('saving');
+  function flushAutoSave() {
+    savePending();
+    setSyncStatus('saved');
+  }
 
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = window.setTimeout(() => {
-      flushAutoSave(newText, attachments);
-    }, 750);
-  };
+  // Every change replaces the draft. Flushing an image edit cancels stale text-only callbacks.
+  function update(next: typeof draft, immediate = false) {
+    latest.current = next;
+    setDraft(next);
+    if (!onAutoSave) return;
+    window.clearTimeout(debounce.current);
+    if (immediate) flushAutoSave();
+    else {
+      setSyncStatus('saving');
+      debounce.current = window.setTimeout(flushAutoSave, 750);
+    }
+  }
 
-  const handleFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploadError(null);
-    const available = MAX_ATTACHMENTS - attachments.length;
-    if (available <= 0) {
-      setUploadError(`Maximum ${MAX_ATTACHMENTS} screenshots allowed`);
+  function close() {
+    if (processing) {
+      closeAfterUpload.current = true;
       return;
     }
-
-    const filesToProcess = Array.from(files).slice(0, available);
-    setProcessing(true);
-
-    try {
-      const processed: NoteAttachment[] = [];
-      for (const file of filesToProcess) {
-        if (!file.type.startsWith('image/')) {
-          setUploadError('Only image files (PNG, JPG, WebP) are supported');
-          continue;
-        }
-        if (file.size > 5 * 1024 * 1024) {
-          setUploadError('Images must be smaller than 5MB');
-          continue;
-        }
-        const item = await processImageFile(file);
-        processed.push(item);
-      }
-
-      const updated = [...attachments, ...processed].slice(0, MAX_ATTACHMENTS);
-      setAttachments(updated);
-      isDirtyRef.current = true;
-      // Auto-save immediately when new images are attached
-      flushAutoSave(draft, updated);
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Could not process image');
-    } finally {
-      setProcessing(false);
-      if (inputRef.current) inputRef.current.value = '';
-    }
-  };
-
-  const handleRemoveAttachment = (id: string) => {
-    const updated = attachments.filter((a) => a.id !== id);
-    setAttachments(updated);
-    if (pendingDelete?.id === id) {
-      setPendingDelete(null);
-    }
-    isDirtyRef.current = true;
-    // Auto-save immediately when an image is removed
-    flushAutoSave(draft, updated);
-  };
-
-  // Safe close handler that guarantees no unsaved note text or images are lost
-  const handleClose = () => {
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    if (isDirtyRef.current) {
-      flushAutoSave(draft, attachments);
-    }
+    flushAutoSave();
     onClose();
-  };
+  }
 
-  const handleExplicitSave = () => {
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    onSave(draft.trim() === '' ? null : draft.trim(), attachments);
-  };
+  function save() {
+    if (processing) return;
+    window.clearTimeout(debounce.current);
+    lastSaved.current = draft;
+    onSave(draft.text.trim() || null, draft.images);
+  }
 
-  const modalTitle =
-    explicitTitle ??
-    (row?.customerNameSnapshot ? `Note · ${row.customerNameSnapshot}` : 'Transaction Note');
-  const modalDescription =
-    explicitDescription ?? (row ? `Row ${row.srNumber}` : undefined);
-  const remaining = LIMITS.noteMax - draft.length;
+  async function attach(files: FileList | null) {
+    if (!files?.length || processing) return;
+    const available = MAX_ATTACHMENTS - draft.images.length;
+    const selected = Array.from(files).slice(0, available);
+    let error = files.length > available ? `Each note can hold up to ${MAX_ATTACHMENTS} images.` : null;
+    const processed: NoteAttachment[] = [];
+    setProcessing(true);
+    setUploadError(null);
+    for (const file of selected) {
+      try {
+        processed.push(await processImageFile(file));
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Could not process the image.';
+      }
+    }
+    if (processed.length) {
+      const { text, images } = latest.current;
+      update({ text, images: [...images, ...processed] }, true);
+    }
+    if (fileInput.current) fileInput.current.value = '';
+    setProcessing(false);
+    setUploadError(error);
+    if (closeAfterUpload.current && !error) {
+      flushAutoSave();
+      onClose();
+    }
+    closeAfterUpload.current = false;
+  }
+
+  function restoreEditorFocus() {
+    // A deletion can remove the thumbnail that had focus before the dialog opened.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) textarea.current?.focus();
+    });
+  }
+
+  function remove(id: string) {
+    update({ ...draft, images: draft.images.filter((image) => image.id !== id) }, true);
+    setPendingDelete(null);
+    setUploadError(null);
+    restoreEditorFocus();
+  }
+
+  const modalTitle = title ?? (row?.customerNameSnapshot ? `Note · ${row.customerNameSnapshot}` : 'Transaction note');
+  const remaining = LIMITS.noteMax - draft.text.length;
+  const count = draft.images.length;
 
   return (
     <>
       <Modal
-        open={isOpen}
-        onClose={handleClose}
+        open
+        onClose={close}
         title={modalTitle}
-        description={modalDescription}
-        size="md"
+        description={description ?? (row ? `Row ${row.srNumber}` : undefined)}
         footer={
           <>
-            {(draft.length > 0 || attachments.length > 0) && (
-              <Button
-                variant="ghost"
+            {(draft.text.length > 0 || count > 0) && (
+              <Button variant="ghost" className="note-clear" disabled={processing}
                 onClick={() => {
-                  setDraft('');
-                  setAttachments([]);
-                  isDirtyRef.current = true;
-                  flushAutoSave('', []);
-                }}
-                className="mr-auto text-[var(--text-3)] hover:text-[var(--danger)]"
-              >
+                  update({ text: '', images: [] }, true);
+                  setUploadError(null);
+                  textarea.current?.focus();
+                }}>
                 Clear all
               </Button>
             )}
-            <Button variant="ghost" onClick={handleClose} data-close>
-              Close
-            </Button>
-            <Button variant="primary" onClick={handleExplicitSave} disabled={processing}>
-              Save note
-            </Button>
+            <Button variant="ghost" onClick={close} data-close>Close</Button>
+            <Button variant="primary" onClick={save} disabled={processing}>Save note</Button>
           </>
         }
       >
-        <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs text-[var(--text-3)]">
-            <span>Details &amp; Context</span>
-            {syncStatus === 'saving' && (
-              <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--accent)] animate-pulse">
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                Auto-saving...
-              </span>
-            )}
-            {syncStatus === 'saved' && (
-              <span className="flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                Auto-saved
-              </span>
-            )}
-          </div>
+        <div className="note-editor" data-drag={dragging || undefined}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={(e) => {
+            if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setDragging(false);
+          }}
+          onDrop={(e) => {
+            setDragging(false);
+            if (!e.dataTransfer.files.length) return;
+            e.preventDefault();
+            void attach(e.dataTransfer.files);
+          }}
+          onPaste={(e) => {
+            if (e.clipboardData.files.length) {
+              e.preventDefault();
+              void attach(e.clipboardData.files);
+            }
+          }}>
           <div>
-            <Textarea
-              rows={5}
-              value={draft}
-              maxLength={LIMITS.noteMax}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              placeholder={placeholder ?? 'Add details, transaction context, or closing remarks…'}
-              aria-label="Note text"
-              className="resize-none"
-            />
-            <div className="mt-1.5 flex items-center justify-between text-[11.5px] text-[var(--text-3)]">
-              <span>Supports up to {MAX_ATTACHMENTS} screenshots • Auto-syncs as you type</span>
-              <span className={remaining < 50 ? 'text-[var(--warning)] font-medium' : ''}>
-                {remaining} character{remaining === 1 ? '' : 's'} left
-              </span>
+            <div className="note-editor-row">
+              <label htmlFor={id}>Note</label>
+              {onAutoSave && (
+                <span role="status" data-saved={syncStatus === 'saved' || undefined}>
+                  {syncStatus === 'idle' && 'Autosave on'}
+                  {syncStatus === 'saving' && <><LoaderCircle size={14} className="animate-spin-slow" aria-hidden />Saving…</>}
+                  {syncStatus === 'saved' && <><Check size={15} aria-hidden />Auto-saved</>}
+                </span>
+              )}
             </div>
+            <Textarea id={id} ref={textarea} rows={5} value={draft.text} maxLength={LIMITS.noteMax}
+              onChange={(e) => update({ ...draft, text: e.target.value })}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  save();
+                }
+              }}
+              placeholder={placeholder ?? 'Add a reminder or transaction details…'}
+              aria-label="Note text" aria-describedby={id + '-count'} />
+            <p className="note-count tabular-nums" id={id + '-count'} data-short={remaining < 50 || undefined}>
+              {remaining} character{remaining === 1 ? '' : 's'} left
+            </p>
           </div>
-
-          {/* Media Attachments Section */}
-          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-2)]">
-                  Screenshots &amp; Media
-                </span>
-                <span className="rounded-full bg-[var(--surface-3)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-2)]">
-                  {attachments.length}/{MAX_ATTACHMENTS}
-                </span>
-              </div>
-
-              <input
-                ref={inputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                className="hidden"
-                onChange={(e) => void handleFiles(e.target.files)}
-              />
-
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={attachments.length >= MAX_ATTACHMENTS || processing}
-                loading={processing}
-                onClick={() => inputRef.current?.click()}
-                className="text-xs h-8 px-2.5"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  className="h-3.5 w-3.5 mr-1"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                >
-                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />
-                </svg>
-                Attach image
-              </Button>
+          <section aria-label="Note attachments">
+            <div className="note-editor-row">
+              <h3>Attachments <span className="num">{count} / {MAX_ATTACHMENTS}</span></h3>
+              {count > 0 && (
+                <Button size="sm" disabled={count >= MAX_ATTACHMENTS} loading={processing}
+                  onClick={() => fileInput.current?.click()}>
+                  {!processing && <Paperclip size={15} aria-hidden />}Attach image
+                </Button>
+              )}
             </div>
-
-            {uploadError && (
-              <p className="mt-2 text-xs text-[var(--danger)] font-medium">{uploadError}</p>
-            )}
-
-            {/* Attachments preview gallery (clean, without edit x marks; long hold to remove) */}
-            {attachments.length > 0 ? (
-              <div className="mt-3">
-                <div className="grid grid-cols-5 gap-2.5">
-                  {attachments.map((img, i) => (
-                    <ThumbnailItem
-                      key={img.id}
-                      img={img}
-                      index={i}
-                      onOpen={(idx) => setLightboxIndex(idx)}
-                      onPromptDelete={(id, name) => setPendingDelete({ id, name })}
-                    />
+            <input ref={fileInput} type="file" accept="image/*" multiple hidden
+              onChange={(e) => void attach(e.target.files)} />
+            {count > 0 ? (
+              <>
+                <div className="ledger-gallery">
+                  {draft.images.map((image, i) => (
+                    <Thumbnail key={image.id} image={image} index={i} disabled={processing}
+                      onOpen={() => setLightboxIndex(i)} onRemove={() => setPendingDelete(image)} />
                   ))}
                 </div>
-                <p className="mt-2 text-[11px] text-[var(--text-3)] text-center sm:text-left">
-                  Tap to view full screen • Press &amp; hold to remove
-                </p>
-              </div>
+                <p>Open to preview. Hold or press Delete to remove.</p>
+              </>
             ) : (
-              <div
-                onClick={() => inputRef.current?.click()}
-                className="mt-2.5 rounded border border-dashed border-[var(--border)] p-3 text-center cursor-pointer hover:bg-[var(--surface-3)]/50 transition-colors"
-              >
-                <p className="text-xs text-[var(--text-3)]">
-                  Attach up to 5 screenshots (less than 5MB each). Click to browse or upload.
-                </p>
-              </div>
+              <button type="button" className="note-upload"
+                disabled={processing} aria-busy={processing} onClick={() => fileInput.current?.click()}>
+                {processing ? <LoaderCircle size={22} aria-hidden className="animate-spin-slow" />
+                  : <ImagePlus size={22} aria-hidden />}
+                {processing ? 'Preparing images…' : 'Attach image'}
+                <span>Choose, drop or paste images up to {MAX_ATTACHMENT_BYTES / 1024 ** 2} MB each.</span>
+              </button>
             )}
-          </div>
+            {uploadError && <p role="alert">{uploadError}</p>}
+          </section>
         </div>
       </Modal>
 
-      {/* Confirmation dialog when an image is held / long-pressed to remove */}
-      {pendingDelete && (
-        <div
-          className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs animate-fade-in"
-          onClick={() => setPendingDelete(null)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="w-full max-w-xs rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-4 shadow-xl text-center animate-fade-rise"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-red-500/10 text-red-600 mb-2.5">
-              <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
-            <h3 className="text-sm font-semibold text-[var(--text-1)]">Remove screenshot?</h3>
-            <p className="mt-1 text-xs text-[var(--text-3)] truncate">
-              {pendingDelete.name || 'This screenshot'}
-            </p>
-            <div className="mt-4 flex items-center justify-center gap-2">
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setPendingDelete(null)}
-                className="text-xs flex-1"
-              >
-                Cancel
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                onClick={() => handleRemoveAttachment(pendingDelete.id)}
-                className="text-xs flex-1 font-semibold"
-              >
-                Remove
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog open={!!pendingDelete} onClose={() => setPendingDelete(null)}
+        title="Remove screenshot?" description={pendingDelete?.name} destructive confirmLabel="Remove"
+        onConfirm={() => { if (pendingDelete) remove(pendingDelete.id); }} />
 
-      {/* Lightbox Modal for Full Resolution Preview & Management */}
-      <ImageLightbox
-        open={lightboxIndex !== null}
-        images={attachments}
-        initialIndex={lightboxIndex ?? 0}
-        onClose={() => setLightboxIndex(null)}
-        onDelete={handleRemoveAttachment}
-      />
+      <ImageLightbox open={lightboxIndex !== null} images={draft.images}
+        initialIndex={lightboxIndex ?? 0} onDelete={remove}
+        onClose={() => { setLightboxIndex(null); restoreEditorFocus(); }} />
     </>
   );
 }
 
-function ThumbnailItem({
-  img,
-  index,
-  onOpen,
-  onPromptDelete,
-}: {
-  img: NoteAttachment;
+function Thumbnail({ image, index, disabled, onOpen, onRemove }: {
+  image: NoteAttachment;
   index: number;
-  onOpen: (index: number) => void;
-  onPromptDelete: (id: string, name: string) => void;
+  disabled: boolean;
+  onOpen: () => void;
+  onRemove: () => void;
 }) {
-  const timerRef = useRef<number | null>(null);
-  const isLongPressRef = useRef(false);
-
-  const startPress = () => {
-    isLongPressRef.current = false;
-    timerRef.current = window.setTimeout(() => {
-      isLongPressRef.current = true;
-      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-        navigator.vibrate?.(50);
-      }
-      onPromptDelete(img.id, img.name);
-    }, 500);
-  };
-
-  const endPress = () => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
-  const handleClick = (e: React.MouseEvent) => {
-    if (isLongPressRef.current) {
-      e.preventDefault();
-      e.stopPropagation();
-      isLongPressRef.current = false;
-      return;
-    }
-    onOpen(index);
-  };
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    onPromptDelete(img.id, img.name);
-  };
+  const timer = useRef<number>();
+  const held = useRef(false);
+  const cancel = () => window.clearTimeout(timer.current);
+  useEffect(() => cancel, []);
 
   return (
-    <div
-      className="group relative aspect-square rounded-md overflow-hidden border border-[var(--border)] bg-[var(--surface-1)] shadow-sm cursor-pointer select-none transition-all hover:border-[var(--accent)] hover:shadow-md"
-      onPointerDown={startPress}
-      onPointerUp={endPress}
-      onPointerCancel={endPress}
-      onContextMenu={handleContextMenu}
-      onClick={handleClick}
-      title="Tap to preview • Press and hold to remove"
-    >
-      <img
-        src={img.dataUrl}
-        alt={img.name}
-        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105 pointer-events-none"
-      />
-      <div className="absolute inset-0 bg-black/0 group-hover:bg-black/25 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
-        <svg
-          viewBox="0 0 24 24"
-          className="h-5 w-5 text-white drop-shadow"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-        >
-          <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </div>
-    </div>
+    <button type="button" className="ledger-image" disabled={disabled} aria-haspopup="dialog"
+      aria-label={`Preview ${image.name || 'image ' + (index + 1)}`} aria-keyshortcuts="Delete"
+      onClick={(e) => { if (!held.current || e.detail === 0) openImagePreview(e.currentTarget, onOpen); }}
+      onKeyDown={(e) => { if (e.key === 'Delete') onRemove(); }}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || disabled) return;
+        held.current = false;
+        timer.current = window.setTimeout(() => {
+          held.current = true;
+          navigator.vibrate?.(50);
+          onRemove();
+        }, 500);
+      }}
+      onPointerLeave={cancel} onPointerUp={cancel} onPointerCancel={cancel}
+      onContextMenu={(e) => { e.preventDefault(); cancel(); if (!disabled) onRemove(); }}>
+      <img src={image.dataUrl} alt="" draggable={false} />
+      <span aria-hidden><Maximize2 size={20} /></span>
+    </button>
   );
 }

@@ -13,8 +13,8 @@ export default defineConfig({
         name: 'Ledger',
         short_name: 'Ledger',
         description: 'Private daily transaction ledger and databook',
-        theme_color: '#101d31',
-        background_color: '#0b1524',
+        theme_color: '#0b1415',
+        background_color: '#0b1415',
         display: 'standalone',
         orientation: 'portrait',
         start_url: '/',
@@ -25,7 +25,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,webp,woff2}'],
         // The API is never cached: reads must come from Dexie (the local
         // source of truth) or the live network, never a stale HTTP cache.
         navigateFallbackDenylist: [/^\/api\//],

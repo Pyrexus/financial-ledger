@@ -1,13 +1,9 @@
-/**
- * Core UI primitives. Built on Tailwind utilities that resolve to the theme
- * token layer, so every control is automatically correct in all 8 themes.
- * Deliberately small and un-clever: no gradients, no glow, no glass except
- * where 16 s3 permits it.
- */
+import { Check, ChevronDown, CircleAlert, Inbox, LoaderCircle } from 'lucide-react';
 import {
   forwardRef,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type SelectHTMLAttributes,
   type ReactNode,
   type TextareaHTMLAttributes,
 } from 'react';
@@ -18,23 +14,11 @@ import { cn } from '../../lib/cn';
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'subtle';
 type ButtonSize = 'sm' | 'md' | 'lg' | 'icon';
 
-const BUTTON_VARIANT: Record<ButtonVariant, string> = {
-  primary:
-    'bg-[var(--accent)] text-[var(--accent-fg)] hover:brightness-110 active:brightness-95 shadow-e1',
-  secondary:
-    'bg-[var(--surface-2)] text-[var(--text-1)] border border-[var(--border)] hover:bg-[var(--surface-3)]',
-  ghost: 'text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]',
-  danger: 'bg-[var(--danger)] text-white hover:brightness-110 active:brightness-95',
-  subtle: 'bg-[var(--accent-soft)] text-[var(--accent)] hover:brightness-105',
+const variants = {
+  primary: 'btn-primary', secondary: 'btn-secondary', subtle: 'btn-subtle',
+  danger: 'btn-danger', ghost: 'btn-ghost',
 };
-
-const BUTTON_SIZE: Record<ButtonSize, string> = {
-  // 44px min touch target on mobile controls (18 s4.1).
-  sm: 'h-9 px-3 text-[13px] rounded-md gap-1.5',
-  md: 'h-11 px-4 text-sm rounded-md gap-2',
-  lg: 'h-12 px-6 text-[15px] rounded-lg gap-2',
-  icon: 'h-11 w-11 rounded-md',
-};
+const sizes = { sm: 'btn-sm', md: 'btn-md', lg: 'btn-lg', icon: 'btn-icon' };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
@@ -50,22 +34,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     <button
       ref={ref}
       disabled={disabled || loading}
-      className={cn(
-        'inline-flex items-center justify-center font-medium whitespace-nowrap select-none',
-        'transition-[background-color,color,filter,box-shadow] duration-150 ease-standard',
-        'disabled:opacity-50 disabled:pointer-events-none',
-        BUTTON_VARIANT[variant],
-        BUTTON_SIZE[size],
-        className,
-      )}
+      aria-busy={loading || undefined}
+      className={cn('btn', sizes[size], variants[variant], className)}
       {...props}
     >
-      {loading && (
-        <span
-          aria-hidden
-          className="animate-spin-slow h-3.5 w-3.5 rounded-full border-2 border-current border-r-transparent"
-        />
-      )}
+      {loading && <LoaderCircle className="animate-spin-slow" size={17} aria-hidden />}
       {children}
     </button>
   );
@@ -85,34 +58,37 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
     <input
       ref={ref}
       aria-invalid={invalid || undefined}
-      className={cn(
-        'w-full h-11 px-3 rounded-md bg-[var(--surface-1)] text-[var(--text-1)]',
-        'border border-[var(--border)] placeholder:text-[var(--text-3)]',
-        'transition-[border-color,box-shadow,background-color] duration-150',
-        'hover:border-[var(--border-strong)] hover:bg-[var(--surface-2)]',
-        'focus:outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] focus:bg-[var(--surface-1)]',
-        'disabled:opacity-60 disabled:cursor-not-allowed',
-        invalid && 'border-[var(--danger)] focus:border-[var(--danger)]',
-        className,
-      )}
+      className={cn('field h-11 px-3', className)}
       {...props}
     />
   );
 });
+
+export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(
+  function Select({ className, ...props }, ref) {
+    return (
+      <div className="relative min-w-0">
+        <select
+          {...props}
+          ref={ref}
+          className={cn('field h-11 min-w-0 appearance-none truncate pl-3 pr-9', className)}
+        />
+        <ChevronDown
+          aria-hidden
+          size={16}
+          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-3)]"
+        />
+      </div>
+    );
+  },
+);
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(
   function Textarea({ className, ...props }, ref) {
     return (
       <textarea
         ref={ref}
-        className={cn(
-          'w-full px-3 py-2.5 rounded-md bg-[var(--surface-1)] text-[var(--text-1)] resize-none',
-          'border border-[var(--border)] placeholder:text-[var(--text-3)]',
-          'transition-[border-color,box-shadow,background-color] duration-150',
-          'hover:border-[var(--border-strong)] hover:bg-[var(--surface-2)]',
-          'focus:outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] focus:bg-[var(--surface-1)]',
-          className,
-        )}
+        className={cn('field px-3 py-2.5 resize-none', className)}
         {...props}
       />
     );
@@ -177,7 +153,6 @@ export function Checkbox({
   tone?: 'accent' | 'success';
   className?: string;
 }) {
-  const activeColor = tone === 'success' ? 'var(--success)' : 'var(--accent)';
   return (
     <button
       type="button"
@@ -186,42 +161,10 @@ export function Checkbox({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={cn(
-        'inline-flex items-center justify-center h-11 w-11 -m-1 rounded-md',
-        'transition-colors duration-150 disabled:opacity-40 disabled:pointer-events-none',
-        'hover:bg-[var(--surface-2)]',
-        className,
-      )}
+      className={cn('check-control', className)}
+      data-tone={tone}
     >
-      <span
-        className="grid place-items-center h-[22px] w-[22px] rounded-[6px] border-2 transition-all duration-200 ease-standard"
-        style={{
-          borderColor: checked ? activeColor : 'var(--border-strong)',
-          background: checked ? activeColor : 'transparent',
-          transform: checked ? 'scale(1.04)' : 'scale(1)',
-        }}
-      >
-        <svg
-          viewBox="0 0 16 16"
-          className="h-3.5 w-3.5"
-          style={{
-            color: tone === 'success' ? 'var(--surface-1)' : 'var(--accent-fg)',
-            opacity: checked ? 1 : 0,
-            transform: checked ? 'scale(1)' : 'scale(0.5)',
-            transition: 'opacity 150ms ease-out, transform 150ms cubic-bezier(0.2,0,0,1)',
-          }}
-          aria-hidden
-        >
-          <path
-            d="M3 8.5l3.2 3.2L13 5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </span>
+      <span><Check size={15} aria-hidden /></span>
     </button>
   );
 }
@@ -308,8 +251,8 @@ export function SectionTitle({
   return (
     <div className="flex items-start justify-between gap-3 mb-3">
       <div className="min-w-0">
-        <h2 className="text-[15px] font-semibold text-[var(--text-1)] leading-tight">{title}</h2>
-        {subtitle && <p className="text-[13px] text-[var(--text-3)] mt-0.5">{subtitle}</p>}
+        <h2 className="text-[17px] sm:text-[18px]">{title}</h2>
+        {subtitle && <p className="text-[13px] text-[var(--text-3)] mt-1">{subtitle}</p>}
       </div>
       {action}
     </div>
@@ -320,14 +263,7 @@ export function SectionTitle({
 
 export function Spinner({ className }: { className?: string }) {
   return (
-    <span
-      aria-hidden
-      className={cn(
-        'animate-spin-slow inline-block h-4 w-4 rounded-full border-2',
-        'border-[var(--accent)] border-r-transparent',
-        className,
-      )}
-    />
+    <LoaderCircle aria-hidden className={cn('animate-spin-slow h-5 w-5 text-accent', className)} />
   );
 }
 
@@ -347,12 +283,10 @@ export function EmptyState({
 }) {
   return (
     <div className={cn('flex flex-col items-center justify-center text-center px-6 py-14', className)}>
-      {icon && (
-        <div className="mb-3 h-12 w-12 grid place-items-center rounded-full bg-[var(--surface-2)] text-[var(--text-3)]">
-          {icon}
-        </div>
-      )}
-      <p className="text-[15px] font-semibold text-[var(--text-1)]">{title}</p>
+      <div aria-hidden className="mb-4 h-12 w-12 grid place-items-center rounded-2xl bg-accent-soft text-accent">
+        {icon ?? <Inbox size={23} />}
+      </div>
+      <p className="font-display text-[17px]">{title}</p>
       {description && (
         <p className="mt-1.5 text-[13.5px] text-[var(--text-3)] max-w-[42ch] leading-relaxed">
           {description}
@@ -377,12 +311,9 @@ export function ErrorState({
   onRetry?: () => void;
 }) {
   return (
-    <div className="flex flex-col items-center text-center px-6 py-12">
+    <div role="alert" className="flex flex-col items-center text-center px-6 py-12">
       <div className="mb-3 h-12 w-12 grid place-items-center rounded-full bg-[var(--danger-soft)] text-[var(--danger)]">
-        <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M12 8v5M12 16.5v.5" strokeLinecap="round" />
-          <circle cx="12" cy="12" r="9" />
-        </svg>
+        <CircleAlert size={23} />
       </div>
       <p className="text-[15px] font-semibold text-[var(--text-1)]">{title}</p>
       {description && (

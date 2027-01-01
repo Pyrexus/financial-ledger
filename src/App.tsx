@@ -6,7 +6,7 @@
  * guards are a UX nicety only - the Worker enforces authorization on every
  * request regardless of what the client renders.
  */
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, useMemo } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell } from './components/AppShell';
@@ -52,7 +52,7 @@ const OwnerPanel = lazy(() =>
  * customers, owner panel). Ledger rows deliberately do NOT go through it -
  * they are driven by Dexie live queries so they work offline (13 s4).
  */
-const queryClient = new QueryClient({
+const createViewClient = () => new QueryClient({
   defaultOptions: {
     queries: {
       retry: (count, err) => {
@@ -65,6 +65,14 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+// A shared browser can switch accounts without reloading the page. Keep
+// read-only results and transient UI such as toasts within the current view.
+function ViewCache({ children }: { children: React.ReactNode }) {
+  const { user } = useSession();
+  const client = useMemo(createViewClient, [user?.id]);
+  return <QueryClientProvider key={user?.id} client={client}>{children}</QueryClientProvider>;
+}
 
 function FullPageLoader({ label = 'Loading' }: { label?: string }) {
   return (
@@ -126,9 +134,9 @@ function UserArea({ children }: { children: React.ReactNode }) {
 export function App() {
   return (
     <BrowserRouter>
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <SessionProvider>
+      <SessionProvider>
+        <ViewCache>
+          <ToastProvider>
             <Routes>
               <Route
                 path="/login"
@@ -242,9 +250,9 @@ export function App() {
               <Route path="/" element={<Navigate to="/home" replace />} />
               <Route path="*" element={<Navigate to="/home" replace />} />
             </Routes>
-          </SessionProvider>
-        </ToastProvider>
-      </QueryClientProvider>
+          </ToastProvider>
+        </ViewCache>
+      </SessionProvider>
     </BrowserRouter>
   );
 }

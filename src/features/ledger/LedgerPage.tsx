@@ -5,41 +5,46 @@
  * table renders instantly from local data and updates the moment a sync
  * reconciles. Writes are local-first and queued.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import {
+  CalendarOff, ChevronLeft, ChevronRight, Download, FileText, Keyboard, Pause, Play, Plus,
+} from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { addDays, computeTotals, localDateKey, resequence } from '../../../shared/business-rules';
-import type { ColumnDefinition, LocalTransaction } from '../../../shared/types';
+import { addDays, computeTotals, isBlankRow, localDateKey, resequence } from '../../../shared/business-rules';
+import type { ColumnDefinition, LocalTransaction, NoteAttachment } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
 import { OfflineBanner } from '../../components/SyncStatusPill';
-import {
-  Badge,
-  Button,
-  EmptyState,
-  Skeleton,
-} from '../../components/ui/primitives';
+import { Button, EmptyState, Skeleton } from '../../components/ui/primitives';
 import { ConfirmDialog, useToast } from '../../components/ui/overlays';
-import { PillButton, StatusBadge } from '../../components/ui/shell-primitives';
-import { IcChevronLeft, IcChevronRight, IcDownload, IcPause, IcPlay } from '../../components/ui/icons';
+import { StatusBadge } from '../../components/ui/shell-primitives';
 import { useSession } from '../../hooks/use-session';
 import { apiGet } from '../../lib/api';
-import { formatDateLong, formatDateMedium } from '../../lib/format';
+import { formatDateMedium } from '../../lib/format';
 import {
   addRow,
   deleteRow,
   openLedgerDay,
-  listDayRows,
+  restoreRow,
   setDayStatus,
   updateDayDetails,
   updateRow,
 } from '../../offline/ledger-repo';
-import type { NoteAttachment } from '../../../shared/types';
+import { useDaySnapshot } from './useDaySnapshot';
 import { LedgerTable } from './LedgerTable';
 import { TotalsBar } from './TotalsBar';
 import { NoteSheet } from './NoteSheet';
 import { DayFooterControls } from './DayFooterControls';
 import { CustomerPicker } from './CustomerPicker';
 import { DatePicker } from './DatePicker';
+import './ledger.css';
+
+// The existing repository treats an image or a custom field alone as a
+// blank placeholder. Such a row has no server copy and bypasses Trash.
+function hasLocalDetailsOnly(row: LocalTransaction) {
+  return row.syncStatus === 'LOCAL_ONLY' && isBlankRow(row) &&
+    (Boolean(row.attachments?.length) || Object.values(row.customValues ?? {}).some((v) => v != null && v !== ''));
+}
 
 export function LedgerPage() {
   const { db, user } = useSession();
@@ -55,10 +60,22 @@ export function LedgerPage() {
   const [dayNoteOpen, setDayNoteOpen] = useState(false);
   const [pickerState, setPickerState] = useState<{ row: LocalTransaction; anchor: HTMLElement } | null>(null);
   const [confirmDayOff, setConfirmDayOff] = useState(false);
+  const [localDelete, setLocalDelete] = useState<LocalTransaction | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
-  const lastOpened = useRef<string>('');
+  const [attempt, setAttempt] = useState(0);
+  const [focusRow, setFocusRow] = useState<{ id: string; trigger: Element | null } | null>(null);
 
   /* -------------------------------------------------- load / open day */
+  // Back and Forward can change the date without unmounting the page.
+  useLayoutEffect(() => {
+    setDayNoteOpen(false);
+    setNoteRow(null);
+    setPickerState(null);
+    setConfirmDayOff(false);
+    setLocalDelete(null);
+    setFocusRow(null);
+  }, [date]);
+
   useEffect(() => {
     if (!db || !user) return;
     let cancelled = false;
@@ -67,7 +84,6 @@ export function LedgerPage() {
     void (async () => {
       try {
         await openLedgerDay(db, user.id, date);
-        if (!cancelled) lastOpened.current = date;
       } catch (e) {
         if (!cancelled) setDayError(e instanceof Error ? e.message : 'Could not open this day');
       } finally {
@@ -77,7 +93,7 @@ export function LedgerPage() {
     return () => {
       cancelled = true;
     };
-  }, [db, user, date]);
+  }, [db, user, date, attempt]);
 
   /* Column definitions are small and change rarely; cached in memory.
      The API returns a list envelope: { items: [...] }. */
@@ -88,17 +104,7 @@ export function LedgerPage() {
   }, []);
 
   /* ------------------------------------------------- live Dexie reads */
-  const day = useLiveQuery(
-    async () => (db ? ((await db.ledgerDays.where('date').equals(date).first()) ?? null) : null),
-    [db, date],
-  );
-
-  const rows = useLiveQuery(
-    async () => (db && day ? await listDayRows(db, day.id) : []),
-    [db, day?.id],
-    [] as LocalTransaction[],
-  );
-
+  const { day, rows } = useDaySnapshot(db, date);
   const pendingSync = useLiveQuery(
     async () => (db ? await db.syncQueue.where('status').anyOf('PENDING', 'FAILED').count() : 0),
     [db],
@@ -106,8 +112,9 @@ export function LedgerPage() {
   );
 
   // Sr Numbers are always contiguous in display order (07 s2.1).
-  const displayRows = useMemo(() => resequence(rows ?? []), [rows]);
+  const displayRows = useMemo(() => resequence(rows), [rows]);
   const totals = useMemo(() => computeTotals(displayRows), [displayRows]);
+  const localDetails = displayRows.filter(hasLocalDetailsOnly);
 
   const customColumns = useMemo(
     () => (Array.isArray(columns) ? columns.filter((c) => !c.isSystem && c.isActive) : []),
@@ -125,16 +132,40 @@ export function LedgerPage() {
     [db, toast],
   );
 
-  const handleAddRow = useCallback(() => {
+  const handleAddRow = useCallback((fromButton = false) => {
     if (!db || !user || !day) return;
-    void addRow(db, user.id, day);
-  }, [db, user, day]);
+    const trigger = document.activeElement;
+    void addRow(db, user.id, day).then((row) => {
+      // Enter keeps its current column. The explicit button starts with the name.
+      if (fromButton) setFocusRow({ id: row.id, trigger });
+    }).catch(() => toast({ title: 'Could not add a row', tone: 'danger' }));
+  }, [db, user, day, toast]);
+
+  const addFromButton = useCallback(() => handleAddRow(true), [handleAddRow]);
+  useLayoutEffect(() => {
+    if (!focusRow) return;
+    const index = displayRows.findIndex((row) => row.id === focusRow.id);
+    if (index < 0) return;
+    if (document.activeElement === focusRow.trigger || document.activeElement === document.body) {
+      document.querySelector<HTMLInputElement>('[data-cell="' + index + '-0"]')?.focus({ preventScroll: true });
+    }
+    setFocusRow(null);
+  }, [focusRow, displayRows]);
 
   const handleDelete = useCallback(
-    (id: string) => {
+    (id: string, confirmed = false) => {
       if (!db) return;
       const row = displayRows.find((r) => r.id === id);
+      if (!row) return;
+      if (hasLocalDetailsOnly(row) && !confirmed) {
+        setLocalDelete(row);
+        return;
+      }
       void deleteRow(db, id).then(() => {
+        if (row.syncStatus === 'LOCAL_ONLY' && isBlankRow(row)) {
+          toast({ title: hasLocalDetailsOnly(row) ? 'Local row deleted' : 'Empty row removed', tone: 'neutral' });
+          return;
+        }
         toast({
           title: 'Row deleted',
           description: row?.customerNameSnapshot
@@ -144,11 +175,11 @@ export function LedgerPage() {
           action: {
             label: 'Undo',
             onClick: () => {
-              void import('../../offline/ledger-repo').then((m) => m.restoreRow(db, id));
+              void restoreRow(db, id).catch(() => toast({ title: 'Could not restore this row', tone: 'danger' }));
             },
           },
         });
-      });
+      }).catch(() => toast({ title: 'Could not delete this row', tone: 'danger' }));
     },
     [db, displayRows, toast],
   );
@@ -157,7 +188,12 @@ export function LedgerPage() {
     if (!db || !user || !day) return;
     setConfirmDayOff(false);
     const next = day.status === 'DAY_OFF' ? 'TRADING_DAY' : 'DAY_OFF';
-    await setDayStatus(db, user.id, day, next);
+    try {
+      await setDayStatus(db, user.id, day, next);
+    } catch {
+      toast({ title: 'Could not change the day status', tone: 'danger' });
+      return;
+    }
     toast({
       title: next === 'DAY_OFF' ? 'Marked as Day Off' : 'Day reopened',
       description:
@@ -224,209 +260,137 @@ export function LedgerPage() {
 
   const isDayOff = day?.status === 'DAY_OFF';
   const isToday = date === today;
+  const hasDayNote = Boolean(day?.note || day?.attachments?.length);
+  const ready = day && !dayError && (!loading || displayRows.length > 0);
+  // Cached rows can be edited immediately. Wait for the refreshed day record
+  // before saving a day-level change against its previous snapshot.
+  const canEditDay = ready && !loading;
 
   return (
-    <Page
-      wide
-      breadcrumbs={[
-        { label: 'Workspace', to: '/home' },
-        { label: 'Ledger', to: '/ledger' },
-        { label: formatDateMedium(date) },
-      ]}
-      eyebrow="Daily ledger"
-      title="Daily Ledger"
-      subtitle="Record and track today's trades."
-      actions={
-        <>
-          <PillButton
-            size="sm"
-            variant="ghost"
-            onClick={() => goToDate(addDays(date, -1))}
-            aria-label="Previous day"
-            icon={<IcChevronLeft size={16} />}
-          />
+    <Page wide>
+      <div className="ledger-heading">
+        <h1>Daily Ledger</h1>
+        <div className="ledger-dates" role="group" aria-label="Ledger date">
+          <Button size="icon" variant="ghost" onClick={() => goToDate(addDays(date, -1))} aria-label="Previous day">
+            <ChevronLeft size={18} aria-hidden />
+          </Button>
           <DatePicker value={date} onChange={goToDate} max={today} />
-          <PillButton
-            size="sm"
-            variant="ghost"
-            onClick={() => goToDate(addDays(date, 1))}
-            aria-label="Next day"
-            disabled={isToday}
-            icon={<IcChevronRight size={16} />}
-          />
-        </>
-      }
-    >
-      <OfflineBanner />
-
-      {/* Day header: date identity + status + day-off control */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-3 sm:mb-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="hidden sm:block text-[17px] sm:text-[18px] font-semibold text-[var(--text-1)] leading-tight">
-              <span className="lg:hidden">{formatDateMedium(date)}</span>
-              <span className="hidden lg:inline">{formatDateLong(date)}</span>
-            </h2>
-            {isToday && <StatusBadge tone="accent">Today</StatusBadge>}
-            {isDayOff && (
-              <StatusBadge tone="warning" icon={<IcPause size={12} />}>
-                Day Off
-              </StatusBadge>
-            )}
-          </div>
-          <p className="text-[12.5px] text-[var(--text-3)] sm:mt-1">
-            {isDayOff
-              ? 'No trading on this date. Rows are preserved.'
-              : `${displayRows.length} row${displayRows.length === 1 ? '' : 's'} · ${totals.completedCount} completed`}
-          </p>
+          <Button size="icon" variant="ghost" onClick={() => goToDate(addDays(date, 1))} aria-label="Next day" disabled={isToday}>
+            <ChevronRight size={18} aria-hidden />
+          </Button>
         </div>
-
-        <div className="flex items-center gap-2">
-          {!isToday && (
-            <PillButton size="sm" variant="ghost" onClick={() => goToDate(today)}>
-              Jump to today
-            </PillButton>
-          )}
-          <PillButton
-            size="sm"
-            variant="secondary"
-            icon={<IcDownload size={14} />}
-            loading={exportingPdf}
-            onClick={() => void handleDownloadPdf()}
-            title="Download daily ledger PDF"
-          >
-            PDF
-          </PillButton>
-          <PillButton
-            size="sm"
-            variant={day?.note || (day?.attachments && day.attachments.length > 0) ? 'primary' : 'secondary'}
-            icon={
-              <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
-                <polyline points="14 2 14 8 20 8" />
-                <line x1="16" y1="13" x2="8" y2="13" />
-                <line x1="16" y1="17" x2="8" y2="17" />
-                <polyline points="10 9 9 9 8 9" />
-              </svg>
-            }
-            onClick={() => setDayNoteOpen(true)}
-            title="Open Day Note & Closing Media"
-          >
-            Day Note
-            {(day?.note || (day?.attachments && day.attachments.length > 0)) && (
-              <span className="ml-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-            )}
-          </PillButton>
-          <PillButton
-            size="sm"
-            variant="secondary"
-            icon={isDayOff ? <IcPlay size={14} /> : <IcPause size={14} />}
-            onClick={() => (isDayOff ? void handleDayOff() : setConfirmDayOff(true))}
-          >
+        {isToday ? (
+          <StatusBadge className="ledger-today" tone="accent">Today</StatusBadge>
+        ) : (
+          <Button size="sm" variant="subtle" className="ledger-jump" onClick={() => goToDate(today)}
+            aria-label="Jump to today">Today</Button>
+        )}
+        <div className="ledger-actions">
+          <Button size="sm" loading={exportingPdf} onClick={() => void handleDownloadPdf()}
+            title="Download daily ledger PDF" disabled={!ready}>
+            {!exportingPdf && <Download size={16} aria-hidden />} PDF
+          </Button>
+          <Button size="sm" onClick={() => setDayNoteOpen(true)} title="Open day note and media"
+            disabled={!canEditDay} aria-haspopup="dialog">
+            <FileText size={16} aria-hidden />Day Note
+            {hasDayNote && <span className="day-note-dot" role="img" aria-label="Has content" />}
+          </Button>
+          <Button size="sm" variant={isDayOff ? 'primary' : 'secondary'}
+            disabled={!canEditDay} onClick={() => (isDayOff ? void handleDayOff() : setConfirmDayOff(true))}>
+            {isDayOff ? <Play size={15} aria-hidden /> : <Pause size={15} aria-hidden />}
             {isDayOff ? 'Reopen day' : 'Mark Day Off'}
-          </PillButton>
+          </Button>
         </div>
       </div>
 
-      {loading && !day ? (
-        <LedgerSkeleton />
-      ) : dayError ? (
-        <div className="card">
+      <OfflineBanner />
+      {dayError ? (
+        <div className="card" role="alert">
           <EmptyState
             title="Could not open this day"
             description={dayError}
-            action={<Button variant="secondary" onClick={() => goToDate(date)}>Retry</Button>}
+            action={<Button onClick={() => setAttempt((n) => n + 1)}>Retry</Button>}
           />
         </div>
-      ) : isDayOff && displayRows.length === 0 ? (
-        <div className="card">
-          <EmptyState
-            icon={
-              <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-                <path d="M8 3v3M16 3v3M3.5 9h17M5 6h14a1.5 1.5 0 011.5 1.5v11A1.5 1.5 0 0119 20H5a1.5 1.5 0 01-1.5-1.5v-11A1.5 1.5 0 015 6zM9.5 13.5l5 4M14.5 13.5l-5 4" />
-              </svg>
-            }
-            title="Day Off"
-            description="This date is marked as a day off. It is excluded from trading-day averages but still appears on your timeline."
-            action={
-              <Button variant="secondary" onClick={() => void handleDayOff()}>
-                Reopen as trading day
-              </Button>
-            }
-          />
-        </div>
-      ) : displayRows.length === 0 ? (
-        <div className="card">
-          <EmptyState
-            icon={
-              <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            }
-            title="No transactions yet"
-            description="Add your first row to start recording this day's transactions."
-            action={<Button variant="primary" onClick={handleAddRow}>Add first row</Button>}
-          />
-        </div>
+      ) : !ready ? (
+        <LedgerSkeleton />
       ) : (
-        <>
-          <LedgerTable
-            rows={displayRows}
-            customColumns={customColumns}
-            readOnly={isDayOff}
-            onEdit={handleEdit}
-            onDelete={handleDelete}
-            onAddRow={handleAddRow}
-            onOpenNote={(row) => setNoteRow(row)}
-            onOpenCustomer={(row, anchor) => setPickerState({ row, anchor })}
-          />
-
-          {!isDayOff && (
-            <div className="mt-3 flex items-center gap-2">
-              <Button size="sm" variant="secondary" onClick={handleAddRow}>
-                <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                Add row
-              </Button>
-              <p className="text-[12px] text-[var(--text-3)] hidden sm:block">
-                Press <Kbd>Enter</Kbd> in the last row to add another.
-              </p>
+        <div className={displayRows.length ? 'ledger-with-dock' : undefined}>
+          {displayRows.length === 0 ? (
+            <div className="card">
+              {isDayOff ? (
+                <EmptyState
+                  icon={<CalendarOff size={23} />}
+                  title="Day Off"
+                  description="This day stays on your timeline and is excluded from trading-day averages."
+                  action={<Button onClick={() => void handleDayOff()}>Reopen as trading day</Button>}
+                />
+              ) : (
+                <EmptyState
+                  icon={<Plus size={23} />}
+                  title="No transactions yet"
+                  description="Add a row to start recording transactions for this day."
+                  action={<Button variant="primary" onClick={addFromButton}>Add first row</Button>}
+                />
+              )}
             </div>
+          ) : (
+            <>
+              {isDayOff && (
+                <div role="status" className="day-off-banner">
+                  <CalendarOff size={18} aria-hidden />
+                  <p><strong>Day Off.</strong> Your rows are preserved. Reopen the day to resume trading.</p>
+                </div>
+              )}
+              {localDetails.length > 0 && (
+                <p role="status" className="day-off-banner">
+                  {localDetails.length === 1 ? 'Row ' : 'Rows '}
+                  {localDetails.map((row) => row.srNumber).join(', ')} saved only on this device.
+                  Add a name, an amount or a text note to sync images and custom fields.
+                </p>
+              )}
+              <LedgerTable
+                key={date}
+                rows={displayRows}
+                targetRowId={params.get('row')}
+                customColumns={customColumns}
+                readOnly={isDayOff}
+                onEdit={handleEdit}
+                onDelete={handleDelete}
+                onAddRow={handleAddRow}
+                onOpenNote={setNoteRow}
+                onOpenCustomer={(row, anchor) => setPickerState({ row, anchor })}
+              />
+              {!isDayOff && (
+                <div className="ledger-shortcuts no-print">
+                  <Keyboard size={17} aria-hidden />
+                  <span><kbd>Enter</kbd> in the last row adds another</span>
+                  <span><kbd>↑</kbd> <kbd>↓</kbd> Move between rows</span>
+                  <span><kbd>Alt</kbd> + <kbd>↓</kbd> Choose a customer</span>
+                </div>
+              )}
+              <TotalsBar key={'totals-' + date} totals={totals} pendingSync={pendingSync}
+                onAddRow={isDayOff ? undefined : addFromButton} />
+            </>
           )}
-
-          {/* Daily Totals Bar */}
-          <div className="mt-4 no-print">
-            <TotalsBar totals={totals} pendingSync={pendingSync} />
-          </div>
-
-          {/* Day Footer Controls: USDT Rate & Balance box and Day Closing Note & Media box */}
-          <DayFooterControls
-            day={day ?? null}
-            readOnly={isDayOff}
-            issuedUsdt={totals.totalUsdt}
-            onUpdateUsdtRate={handleUpdateUsdtRate}
-            onUpdateUsdtPurchased={handleUpdateUsdtPurchased}
-            onOpenDayNote={() => setDayNoteOpen(true)}
-          />
-        </>
-      )}
-
-      {/* When 0 transactions exist on this day, still show DayFooterControls below the empty state */}
-      {!loading && !dayError && displayRows.length === 0 && day && (
-        <DayFooterControls
-          day={day}
-          readOnly={isDayOff}
-          issuedUsdt={totals.totalUsdt}
-          onUpdateUsdtRate={handleUpdateUsdtRate}
-          onUpdateUsdtPurchased={handleUpdateUsdtPurchased}
-          onOpenDayNote={() => setDayNoteOpen(true)}
-        />
+          {loading ? (
+            <Skeleton className="h-44 mt-5" />
+          ) : (
+            <DayFooterControls
+              day={day}
+              readOnly={isDayOff}
+              issuedUsdt={totals.totalUsdt}
+              onUpdateUsdtRate={handleUpdateUsdtRate}
+              onUpdateUsdtPurchased={handleUpdateUsdtPurchased}
+              onOpenDayNote={() => setDayNoteOpen(true)}
+            />
+          )}
+        </div>
       )}
 
       {/* Row Note Sheet */}
       <NoteSheet
-        row={noteRow}
+        row={noteRow?.date === date ? noteRow : null}
         onClose={() => setNoteRow(null)}
         onAutoSave={(note, attachments) => {
           if (noteRow) handleEdit(noteRow.id, { note, attachments });
@@ -439,9 +403,9 @@ export function LedgerPage() {
 
       {/* Common Day Note Sheet */}
       <NoteSheet
-        open={dayNoteOpen}
+        open={Boolean(canEditDay && dayNoteOpen)}
         title={`Day Note · ${formatDateMedium(date)}`}
-        description="Final day closing, handover summary, or important notes with up to 5 screenshots."
+        description="Record closing details or a handover for this day."
         initialNote={day?.note ?? ''}
         initialAttachments={day?.attachments ?? []}
         placeholder="Add day closing summary, reconciliation details, or important reminders for today…"
@@ -470,7 +434,19 @@ export function LedgerPage() {
       />
 
       <ConfirmDialog
-        open={confirmDayOff}
+        open={Boolean(localDelete && localDelete.date === date)}
+        onClose={() => setLocalDelete(null)}
+        onConfirm={() => {
+          if (localDelete) handleDelete(localDelete.id, true);
+          setLocalDelete(null);
+        }}
+        title={`Delete row ${localDelete?.srNumber} from this device?`}
+        description="This row contains local images or custom fields. Deleting it permanently removes them. You can’t undo this action."
+        confirmLabel="Delete row"
+        destructive
+      />
+      <ConfirmDialog
+        open={Boolean(canEditDay && confirmDayOff)}
         onClose={() => setConfirmDayOff(false)}
         onConfirm={() => void handleDayOff()}
         title="Mark this day as a Day Off?"
@@ -485,22 +461,6 @@ export function LedgerPage() {
   );
 }
 
-function Kbd({ children }: { children: React.ReactNode }) {
-  return (
-    <kbd className="inline-block px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-2)]">
-      {children}
-    </kbd>
-  );
-}
-
-function Chevron({ dir }: { dir: 'left' | 'right' }) {
-  return (
-    <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d={dir === 'left' ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7'} />
-    </svg>
-  );
-}
-
 function LedgerSkeleton() {
   return (
     <div className="card p-0 overflow-hidden" aria-busy="true" aria-label="Loading ledger">
@@ -510,7 +470,7 @@ function LedgerSkeleton() {
           <Skeleton className="w-6 h-3.5" />
           <Skeleton className="w-32 h-3.5" />
           <Skeleton className="w-20 h-3.5 ml-auto" />
-          <Skeleton className="w-20 h-3.5" />
+          <Skeleton className="w-20 h-3.5 hidden sm:block" />
           <Skeleton className="w-20 h-3.5" />
         </div>
       ))}

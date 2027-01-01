@@ -1,0 +1,88 @@
+.image-viewer {
+  position: fixed;
+  inset: 0;
+  /* Same layer as a modal. A nested confirmation is appended after the viewer. */
+  z-index: 55;
+  display: grid;
+  justify-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 14px;
+  padding: max(14px, env(safe-area-inset-top)) var(--gutter) max(14px, env(safe-area-inset-bottom));
+  background: radial-gradient(ellipse at top, rgb(6 53 45 / .42), transparent 70%), rgb(3 13 13 / .96);
+  animation: shade-in var(--fast) ease-out;
+  user-select: none;
+}
+.image-viewer header, .image-viewer nav {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px;
+  border-radius: var(--radius-lg);
+  animation: glass-in var(--enter) var(--spring);
+}
+.image-viewer header {
+  min-width: 0;
+  width: min(100%, 1040px);
+  padding-left: 20px;
+  font-weight: 600;
+}
+.image-viewer header .image-viewer-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.image-viewer header .num { margin-inline-end: 8px; font-size: 13px; color: var(--text-2); }
+.image-viewer .btn.image-delete { color: var(--danger); }
+.image-viewer .btn.image-delete:hover { background: var(--danger-soft); }
+.image-viewer > img {
+  view-transition-name: ledger-attachment;
+  align-self: center;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--radius-sm);
+  object-fit: contain;
+  box-shadow: 0 8px 48px rgb(0 0 0 / .38);
+  animation: glass-in var(--enter) var(--ease-out);
+}
+:root:active-view-transition .image-viewer,
+:root:active-view-transition .image-viewer > img { animation: none; }
+::view-transition-group(ledger-attachment) {
+  animation-duration: 300ms;
+  animation-timing-function: var(--ease-out);
+}
+::view-transition-image-pair(ledger-attachment) { overflow: hidden; border-radius: var(--radius-sm); }
+::view-transition-old(ledger-attachment),
+::view-transition-new(ledger-attachment) { height: 100%; object-fit: cover; }
+.image-viewer nav { min-width: 0; max-width: 100%; }
+.image-viewer-thumb {
+  width: 54px;
+  min-width: 0;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 11px;
+  opacity: .7;
+  transition: opacity var(--fast), box-shadow var(--fast), transform var(--enter) var(--spring);
+}
+.image-viewer-thumb img { height: 100%; width: 100%; object-fit: cover; }
+.image-viewer-thumb[aria-current] {
+  box-shadow: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--accent);
+  opacity: 1;
+}
+.image-viewer-thumb:focus-visible { outline-offset: 5px; }
+.image-viewer-thumb:hover { opacity: 1; }
+.image-viewer-thumb:active { transform: scale(.94); }
+@media (max-width: 639px) {
+  .image-viewer header { gap: 2px; font-size: 13px; padding-left: 14px; }
+  .image-viewer header .num { font-size: 12px; margin-inline: 6px 0; }
+  .image-viewer header .btn-sm { min-width: 40px; padding-inline: 0; }
+}
+@media (max-height: 420px) {
+  .image-viewer { gap: 8px; padding-block: 6px; }
+  .image-viewer-thumb { width: 36px; }
+  .image-viewer header, .image-viewer nav { padding-block: 5px; }
+}

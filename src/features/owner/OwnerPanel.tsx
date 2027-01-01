@@ -12,6 +12,7 @@ import { OwnerUsers } from './OwnerUsers';
 import { OwnerColumns } from './OwnerColumns';
 import { OwnerAudit } from './OwnerAudit';
 import { OwnerSystem } from './OwnerSystem';
+import './owner.css';
 
 export function OwnerPanel() {
   return (

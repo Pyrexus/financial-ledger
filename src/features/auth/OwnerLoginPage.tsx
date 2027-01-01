@@ -3,16 +3,16 @@
  * The Worker rejects OWNER credentials at /api/auth/login and USER
  * credentials here, so the two surfaces can never be confused.
  */
+import { ArrowLeft, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Link, useNavigate } from 'react-router-dom';
 import { ownerLoginSchema, type OwnerLoginInput } from '../../../shared/validation';
 import { ApiError, apiPost } from '../../lib/api';
-import { Button, FieldError, Input, Label } from '../../components/ui/primitives';
 import { useSession } from '../../hooks/use-session';
 import { AuthLayout } from './AuthLayout';
-import { PasswordInput } from './PasswordInput';
+import { AuthField, AuthNotice, AuthSubmit } from './AuthControls';
 
 export function OwnerLoginPage() {
   const navigate = useNavigate();
@@ -46,57 +46,40 @@ export function OwnerLoginPage() {
 
   return (
     <AuthLayout
-      badge="Owner"
+      owner
       title="Owner sign-in"
-      subtitle="Administrative access to system health, users, columns and audit."
+      subtitle="Manage users, columns, system health and audit logs."
       footer={
-        <Link to="/login" className="text-[var(--text-3)] hover:text-[var(--text-2)] hover:underline text-[12px]">
-          Back to user sign-in
+        <Link to="/login">
+          <ArrowLeft size={16} aria-hidden /> Back to user sign-in
         </Link>
       }
     >
-      <form onSubmit={onSubmit} noValidate className="space-y-4">
-        {formError && (
-          <div
-            role="alert"
-            className="rounded-md px-3.5 py-3 text-[13px] leading-snug"
-            style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
-          >
-            {formError}
-          </div>
-        )}
-
-        <div>
-          <Label htmlFor="owner-email" required>Owner email</Label>
-          <Input
-            id="owner-email"
-            type="email"
-            autoComplete="email"
-            autoCapitalize="none"
-            spellCheck={false}
-            invalid={Boolean(errors.email)}
-            {...register('email')}
-          />
-          <FieldError>{errors.email?.message}</FieldError>
-        </div>
-
-        <div>
-          <Label htmlFor="owner-password" required>Password</Label>
-          <PasswordInput
-            id="owner-password"
-            autoComplete="current-password"
-            invalid={Boolean(errors.password)}
-            {...register('password')}
-          />
-          <FieldError>{errors.password?.message}</FieldError>
-        </div>
-
-        <Button type="submit" variant="primary" size="lg" className="w-full" loading={isSubmitting}>
-          Sign in as owner
-        </Button>
-
-        <p className="text-[11.5px] text-[var(--text-3)] leading-relaxed pt-1">
-          All owner actions are recorded in the global audit log.
+      <form onSubmit={onSubmit} noValidate>
+        <AuthNotice>{formError}</AuthNotice>
+        <AuthField
+          id="owner-email"
+          type="email"
+          label="Owner email"
+          autoComplete="email"
+          autoCapitalize="none"
+          spellCheck={false}
+          placeholder="owner@example.com"
+          error={errors.email}
+          {...register('email')}
+        />
+        <AuthField
+          id="owner-password"
+          type="password"
+          label="Password"
+          autoComplete="current-password"
+          placeholder="Enter your password"
+          error={errors.password}
+          {...register('password')}
+        />
+        <AuthSubmit busy={isSubmitting} pending="Signing in…">Sign in as owner</AuthSubmit>
+        <p className="auth-audit">
+          <ShieldCheck size={16} aria-hidden /> All owner actions are recorded in the audit log.
         </p>
       </form>
     </AuthLayout>

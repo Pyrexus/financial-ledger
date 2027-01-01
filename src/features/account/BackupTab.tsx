@@ -8,22 +8,20 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLiveQuery } from 'dexie-react-hooks';
-import type { BackupRecord } from '../../../shared/types';
-import { Badge, Button, Card, EmptyState, SectionTitle, Skeleton } from '../../components/ui/primitives';
+import {
+  Cloud, Download, FileJson, FileSpreadsheet, FileText, History, Laptop, ListChecks,
+  Upload, type LucideIcon,
+} from 'lucide-react';
+import type { BackupStatusResponse } from '../../../shared/types';
+import { QueryNotice } from '../../components/ui/query-states';
+import { IconChip } from '../../components/ui/shell-primitives';
+import { Badge, Button, Card, EmptyState, SectionTitle, Skeleton, Spinner } from '../../components/ui/primitives';
 import { Modal, useToast } from '../../components/ui/overlays';
 import { useSession } from '../../hooks/use-session';
 import { useSyncState } from '../../components/SyncStatusPill';
 import { ApiError, apiGet, apiPost } from '../../lib/api';
 import { formatBytes, formatDateTime, formatRelative } from '../../lib/format';
 import type { PdfProgress } from '../backup/pdf';
-
-interface BackupStatusResponse {
-  lastSyncAt: number | null;
-  lastExportAt: number | null;
-  lastExportType: string | null;
-  lastExportStatus: string | null;
-  recent: BackupRecord[];
-}
 
 export function BackupTab() {
   const { db } = useSession();
@@ -167,13 +165,13 @@ export function BackupTab() {
     if (!importPreview) return;
     setBusy('IMPORT');
     try {
-      const res = await apiPost<{ customersInserted: number; daysInserted: number; transactionsInserted: number; transactionsSkipped: number }>(
+      const res = await apiPost<{ transactions: number; skipped: number }>(
         '/api/backup/import',
         importPreview.payload,
       );
       toast({
         title: 'Backup restored',
-        description: `${res.transactionsInserted} added, ${res.transactionsSkipped} already present`,
+        description: `${res.transactions} transactions processed, ${res.skipped} skipped`,
         tone: 'success',
       });
       setImportPreview(null);
@@ -191,157 +189,161 @@ export function BackupTab() {
 
   const s = status.data;
 
+  const offline = status.isPaused || sync.phase === 'OFFLINE';
+
   return (
     <div className="space-y-4">
-      {/* -------------------------------------------------- data status */}
       <Card>
-        <SectionTitle title="Data status" subtitle="Where your records currently live" />
+        <SectionTitle title="Data status" />
+        <QueryNotice query={status} resource="cloud and export history" />
         {status.isLoading ? (
-          <div className="grid sm:grid-cols-2 gap-3">
-            <Skeleton className="h-16" />
-            <Skeleton className="h-16" />
+          <div role="status" className="account-status">
+            <span className="sr-only">Loading data status</span>
+            {[1, 2, 3, 4].map((key) => <Skeleton key={key} className="h-20" />)}
           </div>
         ) : (
-          <div className="grid sm:grid-cols-2 gap-3">
+          <dl className="account-status">
             <StatusRow
+              icon={Laptop}
               label="On this device"
-              value={pending > 0 ? `${pending} item${pending === 1 ? '' : 's'} pending sync` : 'All synced'}
-              tone={pending > 0 ? 'warning' : 'success'}
-              detail={sync.lastSyncAt ? `Last sync ${formatRelative(sync.lastSyncAt)}` : 'Not synced yet'}
+              value={pending > 0 ? `${pending} pending sync` : offline ? 'Offline' : 'Up to date'}
+              tone={pending > 0 || offline ? 'warning' : 'success'}
+              detail={sync.lastSyncAt ? `Last sync ${formatRelative(sync.lastSyncAt)}` : 'No recent sync'}
             />
             <StatusRow
-              label="In the cloud"
-              value={s?.lastSyncAt ? `Confirmed ${formatRelative(s.lastSyncAt)}` : 'No writes recorded yet'}
+              icon={Cloud}
+              label="Cloud storage"
+              value={!s ? 'Unavailable' : s.lastSyncAt ? `Synced ${formatRelative(s.lastSyncAt)}` : 'No sync recorded'}
               tone={s?.lastSyncAt ? 'success' : 'neutral'}
               detail="Cloudflare D1"
             />
             <StatusRow
+              icon={Download}
               label="Last export"
-              value={s?.lastExportAt ? `${s.lastExportType?.replace('USER_EXPORT_', '')} · ${formatRelative(s.lastExportAt)}` : 'Never exported'}
+              value={!s ? 'Unavailable' : s.lastExportAt
+                ? `${s.lastExportType?.replace('USER_EXPORT_', '')} · ${formatRelative(s.lastExportAt)}`
+                : 'No recent export'}
               tone={s?.lastExportStatus === 'SUCCESS' ? 'success' : s?.lastExportAt ? 'danger' : 'neutral'}
-              detail={s?.lastExportAt ? formatDateTime(s.lastExportAt) : 'Download a copy you own'}
+              detail={s?.lastExportAt ? formatDateTime(s.lastExportAt) : undefined}
             />
             <StatusRow
+              icon={ListChecks}
               label="Sync queue"
               value={sync.failed > 0 ? `${sync.failed} failed` : sync.pending > 0 ? `${sync.pending} queued` : 'Empty'}
               tone={sync.failed > 0 ? 'danger' : sync.pending > 0 ? 'warning' : 'success'}
               detail={sync.lastError ?? 'No errors'}
             />
-          </div>
+          </dl>
         )}
       </Card>
 
-      {/* ------------------------------------------------------ exports */}
-      <Card>
-        <SectionTitle
-          title="Export your data"
-          subtitle="An independent copy you own, outside this application"
-        />
-        <div className="grid sm:grid-cols-3 gap-2.5">
-          <ExportButton
-            title="JSON"
-            description="Complete backup, re-importable"
-            loading={busy === 'JSON'}
-            disabled={Boolean(busy)}
-            onClick={() => void exportJson()}
-          />
-          <ExportButton
-            title="CSV"
-            description="Flat transaction rows for spreadsheets"
-            loading={busy === 'CSV'}
-            disabled={Boolean(busy)}
-            onClick={() => void exportCsv()}
-          />
-          <ExportButton
-            title="PDF"
-            description="Formatted full history document"
-            loading={busy === 'PDF'}
-            disabled={Boolean(busy)}
-            onClick={() => void exportPdf()}
-          />
-        </div>
-
-        {pdfProgress && (
-          <div className="mt-3.5 pt-3.5 border-t border-[var(--border)]">
-            <div className="flex items-center justify-between text-[12.5px] mb-2">
-              <span className="text-[var(--text-2)]">Building your document…</span>
-              <span className="num text-[var(--text-3)]">
-                {pdfProgress.daysDone} / {pdfProgress.totalDays} days
-              </span>
-            </div>
-            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--surface-3)' }}>
-              <div
-                className="h-full rounded-full transition-[width] duration-300"
-                style={{
-                  width: `${(pdfProgress.daysDone / Math.max(1, pdfProgress.totalDays)) * 100}%`,
-                  background: 'var(--accent)',
-                }}
-              />
-            </div>
+      <div className="account-transfers">
+        <Card>
+          <SectionTitle title="Export your data" subtitle="Download a copy of your synced records." />
+          <div className="account-exports">
+            <ExportButton
+              title="JSON" icon={FileJson}
+              description="Restorable backup"
+              loading={busy === 'JSON'}
+              disabled={Boolean(busy) || offline}
+              onClick={() => void exportJson()}
+            />
+            <ExportButton
+              title="CSV" icon={FileSpreadsheet}
+              description="Transaction spreadsheet"
+              loading={busy === 'CSV'}
+              disabled={Boolean(busy) || offline}
+              onClick={() => void exportCsv()}
+            />
+            <ExportButton
+              title="PDF" icon={FileText}
+              description="Full ledger history"
+              loading={busy === 'PDF'}
+              disabled={Boolean(busy) || offline}
+              onClick={() => void exportPdf()}
+            />
           </div>
-        )}
-      </Card>
 
-      {/* ------------------------------------------------------- import */}
-      <Card>
-        <SectionTitle
-          title="Restore from a backup"
-          subtitle="Import a JSON backup into your own account"
-        />
-        <p className="text-[13px] text-[var(--text-2)] leading-relaxed mb-3">
-          Records that already exist are matched by id and skipped, so importing an old backup never
-          creates duplicates. Nothing is written until you confirm the preview.
-        </p>
-        <input
-          ref={fileRef}
-          type="file"
-          accept="application/json,.json"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void onPickFile(f);
-            e.target.value = '';
-          }}
-        />
-        <Button variant="secondary" onClick={() => fileRef.current?.click()} disabled={Boolean(busy)}>
-          Choose backup file
-        </Button>
-      </Card>
-
-      {/* ------------------------------------------------------ history */}
-      <Card>
-        <SectionTitle title="Export history" subtitle="Successes and failures, recorded honestly" />
-        {status.isLoading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <Skeleton key={i} className="h-9" />
-            ))}
-          </div>
-        ) : (s?.recent.length ?? 0) === 0 ? (
-          <EmptyState title="No exports yet" description="Your download history will appear here." />
-        ) : (
-          <div className="divide-y divide-[var(--border)] -mx-1">
-            {s?.recent.map((r) => (
-              <div key={r.id} className="flex items-center gap-3 px-1 py-2.5">
-                <Badge tone={r.status === 'SUCCESS' ? 'success' : 'danger'}>
-                  {r.status === 'SUCCESS' ? 'Success' : 'Failed'}
-                </Badge>
-                <span className="text-[13px] text-[var(--text-1)] flex-1 truncate">
-                  {r.type.replace('USER_EXPORT_', '').replace('R2_', 'R2 ')}
-                </span>
-                {r.sizeBytes ? (
-                  <span className="num text-[12px] text-[var(--text-3)] shrink-0">
-                    {formatBytes(r.sizeBytes)}
-                  </span>
-                ) : null}
-                <span className="text-[12px] text-[var(--text-3)] shrink-0 hidden sm:block">
-                  {formatDateTime(r.createdAt)}
+          {pdfProgress && (
+            <div className="mt-4 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[13px]" role="status">
+                <span>Building PDF…</span>
+                <span className="tabular-nums text-content-2">
+                  {pdfProgress.daysDone} / {pdfProgress.totalDays} days
                 </span>
               </div>
-            ))}
-          </div>
-        )}
-      </Card>
+              <progress
+                aria-label="PDF generation"
+                className="w-full h-2 block"
+                value={pdfProgress.daysDone}
+                max={Math.max(1, pdfProgress.totalDays)}
+              />
+            </div>
+          )}
+          <p className="mt-3 text-[12.5px] text-content-3">
+            JSON backups exclude USDT purchase amounts and transaction images.
+          </p>
+        </Card>
+
+        <Card className="flex flex-col items-start">
+          <SectionTitle
+            title="Restore from a backup"
+            subtitle="Choose a Ledger JSON file to preview the records before you confirm."
+          />
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            aria-label="Ledger JSON backup"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void onPickFile(f);
+              e.target.value = '';
+            }}
+          />
+          <Button className="mt-auto" onClick={() => fileRef.current?.click()} disabled={Boolean(busy) || offline}>
+            <Upload size={16} aria-hidden />
+            Choose backup file
+          </Button>
+        </Card>
+      </div>
+
+      {s && (
+        <Card>
+          <SectionTitle title="Export history" />
+          {s.recent.length === 0 ? (
+            <EmptyState
+              icon={<History size={22} />}
+              title="No exports yet"
+              description="Your recent downloads will appear here."
+              className="py-8"
+            />
+          ) : (
+            <ul className="divide-y divide-line border-t border-line" aria-label="Recent exports">
+              {s.recent.map((r) => (
+                <li key={r.id} className="account-log">
+                  <IconChip tone="neutral"><Download size={18} /></IconChip>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="font-semibold">
+                      {r.type.replace('USER_EXPORT_', '').replace('SYSTEM_R2_BACKUP', 'R2 backup')}
+                    </span>
+                    {r.sizeBytes != null && <span className="tabular-nums text-content-3">{formatBytes(r.sizeBytes)}</span>}
+                    {r.status === 'IN_PROGRESS' ? (
+                      <Badge tone="warning">In progress</Badge>
+                    ) : (
+                      <Badge tone={r.status === 'SUCCESS' ? 'success' : 'danger'}>
+                        {r.status === 'SUCCESS' ? 'Success' : 'Failed'}
+                      </Badge>
+                    )}
+                  </div>
+                  <time dateTime={new Date(r.createdAt).toISOString()}>{formatDateTime(r.createdAt)}</time>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      )}
 
       <Modal
         open={Boolean(importPreview)}
@@ -351,26 +353,28 @@ export function BackupTab() {
         footer={
           <>
             <Button variant="ghost" onClick={() => setImportPreview(null)} data-close>Cancel</Button>
-            <Button variant="primary" loading={busy === 'IMPORT'} onClick={() => void runImport()}>
+            <Button variant="primary" loading={busy === 'IMPORT'} disabled={offline} onClick={() => void runImport()}>
               Restore into my account
             </Button>
           </>
         }
       >
         {importPreview && (
-          <div className="space-y-3">
-            <p className="text-[13px] text-[var(--text-2)] leading-relaxed">
-              This backup was created {formatDateTime(importPreview.exportedAt)}. It will be imported
-              into your own account only.
+          <div className="space-y-4">
+            <p className="text-[13px] text-content-2">
+              This backup was created {formatDateTime(importPreview.exportedAt)}.
             </p>
-            <div className="grid grid-cols-3 gap-2.5">
+            <dl className="rounded-md bg-surface-2 py-1 px-4 divide-y divide-line">
               <PreviewStat label="Transactions" value={importPreview.transactions} />
               <PreviewStat label="Ledger days" value={importPreview.ledgerDays} />
               <PreviewStat label="Customers" value={importPreview.customers} />
-            </div>
-            <p className="text-[12px] text-[var(--text-3)] leading-relaxed">
-              Existing records with the same id are left untouched.
+            </dl>
+            <p className="text-[13px] leading-relaxed rounded-md bg-warning-soft text-warning p-3">
+              Existing transactions keep their details. For matching dates, restoring can replace
+              day notes, attachments and rates, and reset USDT purchase amounts. Transaction
+              images and custom column values aren’t restored.
             </p>
+            {offline && <p role="status" className="text-sm text-warning">Reconnect to restore.</p>}
           </div>
         )}
       </Modal>
@@ -380,76 +384,54 @@ export function BackupTab() {
 
 function PreviewStat({ label, value }: { label: string; value: number }) {
   return (
-    <div className="rounded-md px-3 py-2.5" style={{ background: 'var(--surface-2)' }}>
-      <p className="num text-[18px] font-semibold text-[var(--text-1)] leading-none">{value}</p>
-      <p className="text-[11px] text-[var(--text-3)] mt-1.5">{label}</p>
+    <div className="flex items-center justify-between gap-2 py-2.5">
+      <dt className="text-[13px] text-content-2">{label}</dt>
+      <dd className="num">{value}</dd>
     </div>
   );
 }
 
 function StatusRow({
-  label,
-  value,
-  detail,
-  tone,
+  icon: Icon, label, value, detail, tone,
 }: {
+  icon: LucideIcon;
   label: string;
   value: string;
   detail?: string;
   tone: 'success' | 'warning' | 'danger' | 'neutral';
 }) {
-  const color =
-    tone === 'success'
-      ? 'var(--success)'
-      : tone === 'warning'
-        ? 'var(--warning)'
-        : tone === 'danger'
-          ? 'var(--danger)'
-          : 'var(--text-3)';
   return (
-    <div className="rounded-lg px-3.5 py-3" style={{ background: 'var(--surface-2)' }}>
-      <div className="flex items-center gap-2">
-        <span aria-hidden className="h-1.5 w-1.5 rounded-full shrink-0" style={{ background: color }} />
-        <p className="text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--text-3)]">
-          {label}
-        </p>
-      </div>
-      <p className="text-[13.5px] font-medium text-[var(--text-1)] mt-1.5">{value}</p>
-      {detail && <p className="text-[11.5px] text-[var(--text-3)] mt-0.5 truncate">{detail}</p>}
+    <div>
+      <dt className="flex items-center gap-2 text-[13px] font-medium text-content-2">
+        <IconChip tone={tone} size="sm"><Icon size={17} /></IconChip>
+        {label}
+      </dt>
+      <dd className="mt-2 font-semibold tabular-nums">{value}</dd>
+      {detail && <dd className="mt-0.5 text-xs text-content-3">{detail}</dd>}
     </div>
   );
 }
 
 function ExportButton({
-  title,
-  description,
-  onClick,
-  loading,
-  disabled,
+  icon: Icon, title, description, onClick, loading, disabled,
 }: {
+  icon: LucideIcon;
   title: string;
   description: string;
   onClick: () => void;
-  loading?: boolean;
-  disabled?: boolean;
+  loading: boolean;
+  disabled: boolean;
 }) {
   return (
     <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="text-left rounded-lg border border-[var(--border)] bg-[var(--surface-1)] px-3.5 py-3 hover:bg-[var(--surface-2)] transition-colors disabled:opacity-50 disabled:pointer-events-none"
+      type="button" onClick={onClick}
+      disabled={disabled} aria-busy={loading}
+      className="account-export"
     >
-      <div className="flex items-center gap-2">
-        <span className="text-[13.5px] font-semibold text-[var(--text-1)]">{title}</span>
-        {loading && (
-          <span
-            aria-hidden
-            className="animate-spin-slow h-3 w-3 rounded-full border-2 border-[var(--accent)] border-r-transparent"
-          />
-        )}
-      </div>
-      <p className="text-[12px] text-[var(--text-3)] mt-1 leading-snug">{description}</p>
+      <Icon aria-hidden size={22} className="text-accent" />
+      <span className="font-semibold">{title}</span>
+      <span className="text-[12.5px] text-content-3">{description}</span>
+      {loading ? <Spinner className="h-4 w-4" /> : <Download aria-hidden size={16} className="text-content-2" />}
     </button>
   );
 }

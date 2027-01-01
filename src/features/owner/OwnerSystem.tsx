@@ -4,14 +4,24 @@
  * The status shown here mirrors backup_records exactly: an unverified or
  * failed backup is never displayed as green (14 s4).
  */
+import { useState } from 'react';
+import { Cloud, CloudOff, CloudUpload, Database, DatabaseBackup, HardDrive } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { BackupRecord, HealthReport, ListResponse } from '../../../shared/types';
 import { Page } from '../../components/AppShell';
-import { Badge, Button, Card, EmptyState, SectionTitle, Skeleton } from '../../components/ui/primitives';
+import { Button, Card, EmptyState, SectionTitle } from '../../components/ui/primitives';
 import { useToast } from '../../components/ui/overlays';
 import { ApiError, apiGet, apiPost } from '../../lib/api';
-import { formatBytes, formatDateTime, formatRelative } from '../../lib/format';
-import { HealthCard } from './HealthCard';
+import { formatBytes, formatDateTime } from '../../lib/format';
+import { BackupBadge, LastBackup, ServiceRow } from './HealthCard';
+import { LoadingRows, OwnerList, QueryNotice } from './OwnerUI';
+
+const BACKUP_NAMES: Record<BackupRecord['type'], string> = {
+  SYSTEM_R2_BACKUP: 'R2 system backup',
+  USER_EXPORT_CSV: 'CSV export',
+  USER_EXPORT_JSON: 'JSON export',
+  USER_EXPORT_PDF: 'PDF export',
+};
 
 export function OwnerSystem() {
   const qc = useQueryClient();
@@ -27,7 +37,9 @@ export function OwnerSystem() {
     queryFn: () => apiGet<ListResponse<BackupRecord>>('/api/owner/backup/history'),
   });
 
+  const [starting, setStarting] = useState(false);
   const trigger = async () => {
+    setStarting(true);
     try {
       const res = await apiPost<{ status: string; record?: BackupRecord }>('/api/owner/backup/trigger');
       void qc.invalidateQueries({ queryKey: ['owner'] });
@@ -53,6 +65,8 @@ export function OwnerSystem() {
         description: e instanceof ApiError ? e.message : undefined,
         tone: 'danger',
       });
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -61,125 +75,101 @@ export function OwnerSystem() {
 
   return (
     <Page
-      title="Backup and storage"
-      subtitle="R2 snapshots, history and manual controls"
+      title="Backup and Storage"
       actions={
         <Button
-          size="sm"
           variant="primary"
+          loading={starting}
           disabled={h?.r2 === 'NOT_CONFIGURED'}
           onClick={() => void trigger()}
         >
+          {!starting && <CloudUpload aria-hidden size={17} />}
           Trigger backup now
         </Button>
       }
     >
+      <QueryNotice query={health} resource="storage status" />
       {health.isLoading ? (
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Skeleton key={i} className="h-24" />
-          ))}
-        </div>
+        <Card className="mb-5"><LoadingRows count={3} /></Card>
       ) : h ? (
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
-          <HealthCard
-            title="R2 bucket"
-            status={h.r2}
-            detail={h.r2 === 'NOT_CONFIGURED' ? 'Bind BACKUP_BUCKET to enable' : 'Object storage reachable'}
-          />
-          <HealthCard title="D1 database" status={h.d1} detail={`${h.dbLatencyMs} ms ping`} />
-          <Card>
-            <p className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-3)] leading-none">
-              Last backup
-            </p>
-            <p className="text-[15px] font-medium text-[var(--text-1)] mt-2.5 leading-none">
-              {h.lastBackupAt ? formatRelative(h.lastBackupAt) : 'Never'}
-            </p>
-            <p
-              className="text-[11.5px] mt-2"
-              style={{
-                color:
-                  h.lastBackupStatus === 'SUCCESS'
-                    ? 'var(--success)'
-                    : h.lastBackupStatus === 'FAILURE'
-                      ? 'var(--danger)'
-                      : 'var(--text-3)',
-              }}
+        <Card className="mb-5">
+          <div className="grid divide-y divide-[var(--border)] lg:grid-cols-3 lg:divide-x lg:divide-y-0">
+            <div className="lg:pr-6">
+              <ServiceRow
+                icon={Cloud}
+                title="R2 Bucket"
+                status={h.r2}
+                detail={h.r2 === 'NOT_CONFIGURED' ? 'No bucket bound' : 'Object storage'}
+              />
+            </div>
+            <div className="lg:px-6">
+              <ServiceRow icon={Database} title="D1 Database" status={h.d1} detail={`${h.dbLatencyMs} ms ping`} />
+            </div>
+            <div className="flex items-center gap-2 py-3.5 sm:gap-3 lg:pl-6">
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[12px] bg-[var(--surface-2)] text-[var(--text-2)]">
+                <DatabaseBackup size={18} aria-hidden />
+              </span>
+              <div className="min-w-0">
+                <p className="mb-1 text-[13px] font-semibold">Last Backup</p>
+                <LastBackup report={h} />
+              </div>
+            </div>
+          </div>
+          {h.r2 === 'NOT_CONFIGURED' && (
+            <div
+              className="mt-3 flex items-start gap-3 rounded-[16px] bg-[var(--warning-soft)] p-4 text-[13px] leading-relaxed"
+              role="status"
             >
-              {h.lastBackupStatus ?? 'No backup recorded yet'}
-            </p>
-          </Card>
-        </div>
+              <CloudOff aria-hidden size={18} className="mt-0.5 shrink-0 text-[var(--warning)]" />
+              <div>
+                <p className="font-semibold text-[var(--warning)]">Scheduled backups are off</p>
+                <p className="mt-1 text-[var(--text-2)]">
+                  Bind <code className="font-mono text-[12px]">BACKUP_BUCKET</code> to enable R2 snapshots.
+                  D1 Time Travel still provides short-term recovery, and users can export their own data.
+                </p>
+              </div>
+            </div>
+          )}
+        </Card>
       ) : null}
 
-      {h?.r2 === 'NOT_CONFIGURED' && (
-        <div
-          className="rounded-lg px-4 py-3.5 mb-4 text-[13px] leading-relaxed"
-          style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
-          role="status"
-        >
-          <span className="font-semibold">Automated backups are not active.</span> No R2 bucket is
-          bound to this deployment, so scheduled snapshots cannot run. D1 Time Travel still provides
-          short-term recovery, and users can export their own data at any time.
-        </div>
-      )}
-
-      <Card padded={false}>
-        <div className="px-4 pt-4">
-          <SectionTitle
-            title="Backup history"
-            subtitle="Every attempt, including failures"
-          />
+      <Card padded={false} className="overflow-hidden">
+        <div className="px-4 pt-5 sm:px-6">
+          <SectionTitle title="Backup History" />
+          <QueryNotice query={history} resource="backup history" />
         </div>
         {history.isLoading ? (
-          <div className="px-4 pb-4 space-y-2">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <Skeleton key={i} className="h-9" />
-            ))}
-          </div>
-        ) : items.length === 0 ? (
-          <EmptyState
-            title="No backups recorded"
-            description="Scheduled and manual backup attempts will be listed here."
-          />
-        ) : (
-          <div className="divide-y divide-[var(--border)]">
+          <div className="px-5 pb-5"><LoadingRows /></div>
+        ) : items.length > 0 ? (
+          <OwnerList variant="backups" label="Backup history" headings={['Backup', 'Size', 'Created', 'Status']}>
             {items.map((r) => (
-              <div key={r.id} className="flex items-center gap-3 px-4 py-2.5">
-                <Badge
-                  tone={
-                    r.status === 'SUCCESS' ? 'success' : r.status === 'IN_PROGRESS' ? 'info' : 'danger'
-                  }
-                >
-                  {r.status === 'SUCCESS' ? 'Success' : r.status === 'IN_PROGRESS' ? 'Running' : 'Failed'}
-                </Badge>
-                <div className="min-w-0 flex-1">
-                  <p className="text-[13px] text-[var(--text-1)] truncate">
-                    {r.type.replace(/_/g, ' ')}
-                  </p>
+              <li key={r.id} className="owner-row">
+                <div>
+                  <p className="font-semibold">{BACKUP_NAMES[r.type] ?? r.type.replace(/_/g, ' ')}</p>
                   {r.errorMessage && (
-                    <p className="text-[11.5px] text-[var(--danger)] truncate mt-0.5">
-                      {r.errorMessage}
-                    </p>
+                    <p className="mt-1 text-[12px] text-[var(--danger)]">{r.errorMessage}</p>
                   )}
                   {r.fileRef && !r.errorMessage && (
-                    <p className="text-[11.5px] text-[var(--text-3)] truncate mt-0.5 font-mono">
-                      {r.fileRef}
-                    </p>
+                    <p className="mt-1 font-mono text-[12px] text-[var(--text-3)]">{r.fileRef}</p>
                   )}
                 </div>
-                {r.sizeBytes ? (
-                  <span className="num text-[12px] text-[var(--text-3)] shrink-0">
-                    {formatBytes(r.sizeBytes)}
-                  </span>
-                ) : null}
-                <span className="text-[11.5px] text-[var(--text-3)] shrink-0 hidden sm:block">
-                  {formatDateTime(r.createdAt)}
+                <span className="owner-file-size num text-[12px] text-[var(--text-2)]">
+                  {r.sizeBytes ? formatBytes(r.sizeBytes) : '—'}
                 </span>
-              </div>
+                <time className="text-[12px] tabular-nums text-[var(--text-2)]" dateTime={new Date(r.createdAt).toISOString()}>
+                  {formatDateTime(r.createdAt)}
+                </time>
+                <span className="owner-outcome"><BackupBadge status={r.status} /></span>
+              </li>
             ))}
-          </div>
-        )}
+          </OwnerList>
+        ) : history.data ? (
+          <EmptyState
+            icon={<HardDrive size={22} aria-hidden />}
+            title="No backups recorded"
+            description="Scheduled and manual backup attempts will appear here."
+          />
+        ) : null}
       </Card>
     </Page>
   );
